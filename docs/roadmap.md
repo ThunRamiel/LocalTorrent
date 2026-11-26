@@ -43,7 +43,7 @@ docs/                architecture, decisions, reports
 | # | Stage | Owner → verifier | Done when | Status |
 |---|---|---|---|---|
 | E0 | Housekeeping: initial commit, vendor fork, doc fixes | main | clean repo, vendored fork tests pass | done 2026-11-26 (librqbit 65 passed, 0 failed, 6 ignored) |
-| E1 | Contracts: engine API, events, errors, Tauri commands, torrent lifecycle, SQLite schema v1 | main → QA review | interfaces frozen (doc and type code) | |
+| E1 | Contracts: engine API, events, errors, Tauri commands, torrent lifecycle, SQLite schema v1 | main → QA review | interfaces frozen (doc and type code) | done 2026-11-26 (doc frozen; type code moves to E2) |
 | E2 | Skeleton: workspace, Tauri, React, tracing, i18n, `check` script | main | app opens, `check` is green | |
 | E3 | Engine hardening: fastresume off, propagate `on_piece_completed` errors, hash-fail event, panic/abort cleanup test | bittorrent-core → QA | patches listed in VENDOR.md, tests green | |
 | E4 | Core: magnet and .torrent, pause, resume, remove, status stream, graceful shutdown | bittorrent-core → QA | integration tests download a local test torrent | |

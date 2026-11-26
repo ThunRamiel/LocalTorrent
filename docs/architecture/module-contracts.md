@@ -181,7 +181,7 @@ QA must independently verify critical functionality.
 2. DeepGuard receives a scan request.
 3. DeepGuard analyzes file content.
 4. DeepGuard returns findings and classification.
-5. Storage performs quarantine operations when authorized.
+5. DeepGuard quarantines files it classifies as malicious (move, never delete), using a Storage safe-move helper.
 6. UI displays the result.
 
 ## 9. Error Handling

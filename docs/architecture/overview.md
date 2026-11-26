@@ -163,6 +163,8 @@ Status: Initial architecture definition.
 Decided:
 - BitTorrent engine: librqbit (see [ADR-0001](../decisions/ADR-0001-bittorrent-engine.md)).
 
+Concrete interfaces: see [contracts.md](contracts.md).
+
 Not yet finalized:
 - Internal module interfaces.
 - Rust crate structure.
