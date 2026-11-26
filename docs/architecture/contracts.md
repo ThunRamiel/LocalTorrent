@@ -291,7 +291,8 @@ CREATE TABLE torrents (
   downloaded    INTEGER NOT NULL DEFAULT 0,
   seed_ratio    REAL,                       -- NULL = global setting
   seed_minutes  INTEGER,
-  seeding_secs  INTEGER NOT NULL DEFAULT 0
+  seeding_secs  INTEGER NOT NULL DEFAULT 0,
+  owns_files    INTEGER NOT NULL DEFAULT 0  -- 1 when a librqbit add succeeded (E4 B1): only then may remove delete files
 );
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);   -- JSON values
 CREATE TABLE scans (
@@ -310,6 +311,41 @@ CREATE TABLE quarantine (
 - **Ratio:** librqbit's `uploaded_bytes` covers only the current live session (it is 0 while paused). Core adds up the differences and saves them every 30 s, and on pause and shutdown.
 - **Not stored in SQLite:** have-bitfields (they live in the E6 fastresume files) and per-second stats.
 - librqbit's DHT persistence is redirected to `%LOCALAPPDATA%\LocalTorrent\dht\`.
+
+### 11.1 Storage API (E6, `crates/engine/src/storage`, owned by storage-engineer)
+
+The API is synchronous. One rusqlite connection sits behind a `std::sync::Mutex`; every call is a small, fast statement. Core never holds the store lock across an `.await`.
+
+```rust
+pub struct Store;                                   // Send + Sync
+pub enum DesiredState { Running, Paused, Completed }
+pub struct StoredTorrent {
+    pub id: TorrentId, pub name: String,
+    pub metainfo: Option<Vec<u8>>, pub magnet: Option<String>,
+    pub save_path: PathBuf, pub desired_state: DesiredState,
+    pub only_files: Option<Vec<FileIndex>>, pub owns_files: bool,
+    pub added_at: i64, pub completed_at: Option<i64>,
+    pub uploaded: u64, pub downloaded: u64,
+}
+impl Store {
+    pub fn open(path: &Path) -> Result<Store, EngineError>;      // create dirs, pragmas, migrate
+    pub fn load_settings(&self, defaults: &Settings) -> Result<Option<Settings>, EngineError>; // None = never saved; missing/bad fields fall back to defaults
+    pub fn save_settings(&self, s: &Settings) -> Result<(), EngineError>;
+    pub fn torrents(&self) -> Result<Vec<StoredTorrent>, EngineError>;
+    pub fn upsert_torrent(&self, t: &StoredTorrent) -> Result<(), EngineError>;
+    pub fn set_desired_state(&self, id: &TorrentId, s: DesiredState) -> Result<(), EngineError>;
+    pub fn set_metainfo(&self, id: &TorrentId, name: &str, metainfo: &[u8]) -> Result<(), EngineError>;
+    pub fn set_owns_files(&self, id: &TorrentId, owns: bool) -> Result<(), EngineError>;
+    pub fn set_only_files(&self, id: &TorrentId, files: Option<&[FileIndex]>) -> Result<(), EngineError>;
+    pub fn add_transfer(&self, id: &TorrentId, uploaded: u64, downloaded: u64) -> Result<(), EngineError>; // deltas
+    pub fn mark_completed(&self, id: &TorrentId, at: i64) -> Result<(), EngineError>;
+    pub fn delete_torrent(&self, id: &TorrentId) -> Result<(), EngineError>;
+}
+```
+
+- Errors map to `storage.*` codes; SQLITE_FULL maps to `storage.disk_full`.
+- Settings are stored as one JSON value under the key `settings`. Unknown or missing fields fall back to defaults, so old databases keep working.
+- Have-bitfields are not stored in SQLite. They are files under `<data_dir>\fastresume\<info-hash>.bitv`, written by the vendored file-backed bitfield factory (E6 patch).
 
 ## 12. Network interface binding (VPN kill switch, E7)
 
@@ -335,7 +371,7 @@ The E7 spike estimates the patch size for each option, tests for traffic leaks w
 | Setting | Applies |
 |---|---|
 | `downloadDir`, `language (system/pl/en)`, `theme (system/light/dark)` | immediately |
-| `limits { downKiBps?, upKiBps? }` | immediately (librqbit limits can change at runtime) |
+| `limits { downKibps?, upKibps? }` | immediately (librqbit limits can change at runtime) |
 | `seeding { ratio?, minutes? }`, `queue { maxActiveDownloads, maxActiveSeeds }` (E7) | immediately |
 | `deepguard { enabled, autoScan }` (E8) | immediately |
 | `listenPort`, `dht`, `upnp`, `network { bindInterface?, killSwitch }` (E7) | **next start**: these are read only when the session is created, and restarting the session means a full re-check while fastresume is off. `update_settings` returns them in `restartRequired` and emits a `notice`. |

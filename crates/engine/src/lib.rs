@@ -3,5 +3,6 @@
 
 pub mod api;
 pub mod core;
+pub mod storage;
 
 pub use core::{Engine, EventReceiver};
