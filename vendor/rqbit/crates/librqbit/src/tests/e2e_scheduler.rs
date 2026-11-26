@@ -58,6 +58,7 @@ struct Observed {
     fail_completion: AtomicBool,
     /// Fault injection: the next read returns one flipped byte (one-shot).
     corrupt_next_read: AtomicBool,
+    reads: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ impl TorrentStorage for CheckingStorage {
     }
 
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        self.observed.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.pread_exact(file_id, offset, buf)?;
         if self
             .observed
@@ -499,14 +501,24 @@ async fn test_spike_e2e_reverse_scheduler_drives_order() {
         proposals.windows(2).all(|w| w[0] > w[1]),
         "with healthy seeders, reservations must be strictly descending"
     );
-    // The effect is visible in what completes first.
+    info!(proposals = proposals.len(), "spike e2e reverse");
+    drop(d);
+
+    // The effect is visible in what completes first. With one seeder this holds by
+    // construction: a peer keeps at most DEFAULT_PEER_REQUEST_WINDOW (128) chunks = 64 pieces
+    // in flight, so before the 10th completion only pieces >= total - 64 - 9 are reserved.
+    // With 4 seeders it does not: 4 x 64 >= total, so if they connect at about the same
+    // time (e.g. under load) the whole torrent is reserved in 4 descending blocks before
+    // anything completes, and each block's top piece completes in parallel.
+    let fx = fixture(&[0]).await;
+    let d = download(&fx, Arc::new(Reverse::default())).await;
+    d.assert_identical(&fx);
     let completed = d.completed();
     let first10 = &completed[..10];
     assert!(
         first10.iter().all(|&p| p >= total / 2),
         "first completed pieces should be from the top half: {first10:?}"
     );
-    info!(proposals = proposals.len(), ?first10, "spike e2e reverse");
 }
 
 /// 12. Invalid decisions are rejected and do not corrupt the download.
@@ -713,4 +725,236 @@ async fn test_e3_peer_task_panic_cleans_up() {
     let (connections, errors) = d.peer_counters();
     assert!(connections >= 2, "the peer should have been reconnected");
     assert!(errors >= 1, "the panic should count as a peer error");
+}
+
+// ---------------------------------------------------------------------------
+// E6 fastresume without session persistence (LocalTorrent)
+// ---------------------------------------------------------------------------
+
+/// A client session with fastresume bitfields in `bitv_dir`, downloading into `out`, and
+/// waits until the torrent is complete. Without `peers` only local data can complete it.
+async fn resume_client(
+    fx: &Fixture,
+    out: &Path,
+    bitv_dir: &Path,
+    peers: bool,
+    observed: Arc<Observed>,
+) -> (Arc<Session>, ManagedTorrentHandle) {
+    let session = Session::new_with_opts(
+        out.to_owned(),
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            fastresume: true,
+            bitv_factory: Some(Arc::new(
+                crate::FileBitVFactory::new(bitv_dir.to_owned()).unwrap(),
+            )),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let handle = session
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(fx.torrent.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                initial_peers: peers.then(|| fx.peers.clone()),
+                output_folder: Some(out.to_str().unwrap().to_owned()),
+                storage_factory: Some(
+                    CheckingFactory {
+                        source_dir: fx.source.path().to_owned(),
+                        observed,
+                    }
+                    .boxed(),
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    timeout(Duration::from_secs(60), handle.wait_until_completed())
+        .await
+        .expect("download timed out")
+        .expect("download failed");
+    (session, handle)
+}
+
+/// Pauses (the live bitfield gets its final flush) and stops the session.
+async fn stop_client(session: Arc<Session>, handle: ManagedTorrentHandle) {
+    session.pause(&handle).await.unwrap();
+    session.stop().await;
+}
+
+fn bitv_path(fx: &Fixture, bitv_dir: &Path) -> PathBuf {
+    let info = crate::torrent_from_bytes(&fx.torrent).unwrap();
+    bitv_dir.join(format!("{}.bitv", info.info_hash.as_string()))
+}
+
+/// Waits until the bitfield file claims every piece (it is flushed asynchronously).
+async fn wait_bitv_complete(fx: &Fixture, bitv_dir: &Path) {
+    let path = bitv_path(fx, bitv_dir);
+    let n = total_pieces() as usize;
+    let nbytes = n.div_ceil(8);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(b) = std::fs::read(&path)
+                && b.len() == nbytes + 20
+                && b[..nbytes].iter().map(|x| x.count_ones()).sum::<u32>() == n as u32
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bitfield never flushed as complete");
+}
+
+fn assert_identical_dir(fx: &Fixture, out: &Path) {
+    for f in 0..NUM_FILES {
+        let name = format!("{f}.data");
+        let src = std::fs::read(fx.source.path().join(&name)).unwrap();
+        let got = std::fs::read(out.join(&name)).unwrap();
+        assert!(src == got, "{name} differs from source");
+    }
+}
+
+/// A full check reads every piece at least once. A fastresume validation reads at most
+/// 2 pieces per file plus 64 sampled ones, each spanning at most 2 files: fewer reads.
+fn full_check_reads() -> u64 {
+    total_pieces() as u64
+}
+const _: () =
+    assert!(2 * (2 * NUM_FILES as u64 + 64) < (NUM_FILES * FILE_LEN) as u64 / PIECE_LEN as u64);
+
+/// (a) + (d): download, stop, restart with the same bitfield folder: the torrent is
+/// complete from local data without a full re-check. Every piece reached the storage's
+/// on_piece_completed() (where the filesystem storage fsyncs) exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e6_fastresume_round_trip() {
+    let fx = fixture(&[0]).await;
+    let out = tempfile::TempDir::with_prefix("rqbit_e6_out").unwrap();
+    let bitv = tempfile::TempDir::with_prefix("rqbit_e6_bitv").unwrap();
+
+    let first = Arc::new(Observed::default());
+    let (s, h) = resume_client(&fx, out.path(), bitv.path(), true, first.clone()).await;
+    let mut completed = first.completed.lock().unwrap().clone();
+    completed.sort_unstable();
+    assert_eq!(completed, (0..total_pieces()).collect::<Vec<_>>());
+    assert!(
+        first.reads.load(Ordering::Relaxed) >= full_check_reads(),
+        "first start runs a full check (nothing to resume from)"
+    );
+    stop_client(s, h).await;
+    wait_bitv_complete(&fx, bitv.path()).await;
+
+    let second = Arc::new(Observed::default());
+    let (s, h) = resume_client(&fx, out.path(), bitv.path(), false, second.clone()).await;
+    let reads = second.reads.load(Ordering::Relaxed);
+    assert!(
+        reads < full_check_reads(),
+        "full re-check ran: {reads} reads"
+    );
+    assert_eq!(second.writes.load(Ordering::Relaxed), 0);
+    assert!(h.stats().finished);
+    assert_identical_dir(&fx, out.path());
+    stop_client(s, h).await;
+}
+
+/// (b): a short, corrupt or wrong-sized bitfield is never trusted: full check, data correct.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e6_bad_bitfield_means_full_check() {
+    use sha1w::ISha1;
+
+    let fx = fixture(&[0]).await;
+    let out = tempfile::TempDir::with_prefix("rqbit_e6_out").unwrap();
+    let bitv = tempfile::TempDir::with_prefix("rqbit_e6_bitv").unwrap();
+    let (s, h) = resume_client(&fx, out.path(), bitv.path(), true, Default::default()).await;
+    stop_client(s, h).await;
+
+    let nbytes = (total_pieces() as usize).div_ceil(8);
+    let all_ones = vec![0xffu8; nbytes];
+    let checksummed = |bits: &[u8]| {
+        let mut h = sha1w::Sha1::new();
+        h.update(bits);
+        [bits, &h.finish()].concat()
+    };
+    let mut bad_sum = checksummed(&all_ones);
+    *bad_sum.last_mut().unwrap() ^= 1;
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("empty", vec![]),
+        ("short", all_ones[..nbytes / 2].to_vec()),
+        ("bad checksum", bad_sum),
+        // A valid file for a torrent of another size: caught by the piece-count check.
+        ("wrong length", checksummed(&all_ones[..nbytes - 1])),
+    ];
+    for (name, content) in cases {
+        // A fresh folder per case: no flusher of an earlier session can rewrite the file.
+        let dir = tempfile::TempDir::with_prefix("rqbit_e6_bad").unwrap();
+        std::fs::write(bitv_path(&fx, dir.path()), &content).unwrap();
+        let observed = Arc::new(Observed::default());
+        let (s, h) = resume_client(&fx, out.path(), dir.path(), false, observed.clone()).await;
+        let reads = observed.reads.load(Ordering::Relaxed);
+        assert!(
+            reads >= full_check_reads(),
+            "{name}: bitfield trusted, {reads} reads"
+        );
+        assert!(h.stats().finished, "{name}");
+        assert_identical_dir(&fx, out.path());
+        stop_client(s, h).await;
+        wait_bitv_complete(&fx, dir.path()).await; // replaced by a valid one
+    }
+}
+
+/// (c): data changed while stopped is not reported as had; the client re-downloads it.
+/// Truncating the last file (only its last claimed piece sees it: no other file starts
+/// there), deletion (first claimed piece) and one flipped byte in a first piece (a hash
+/// mismatch, which upstream ignored).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e6_data_changed_while_stopped() {
+    let fx = fixture(&[0]).await;
+    let out = tempfile::TempDir::with_prefix("rqbit_e6_out").unwrap();
+    let bitv = tempfile::TempDir::with_prefix("rqbit_e6_bitv").unwrap();
+    let (s, h) = resume_client(&fx, out.path(), bitv.path(), true, Default::default()).await;
+    stop_client(s, h).await;
+
+    let damage: [(_, fn(&Path)); 3] = [
+        ("truncated by 1 byte", |p| {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(p.join("3.data"))
+                .unwrap();
+            f.set_len(FILE_LEN as u64 - 1).unwrap();
+        }),
+        ("deleted", |p| {
+            std::fs::remove_file(p.join("1.data")).unwrap()
+        }),
+        ("byte flipped in first piece", |p| {
+            let path = p.join("3.data");
+            let mut b = std::fs::read(&path).unwrap();
+            b[10] ^= 0xff;
+            std::fs::write(&path, b).unwrap();
+        }),
+    ];
+    for (name, damage) in damage {
+        wait_bitv_complete(&fx, bitv.path()).await;
+        damage(out.path());
+        let observed = Arc::new(Observed::default());
+        let (s, h) = resume_client(&fx, out.path(), bitv.path(), true, observed.clone()).await;
+        let reads = observed.reads.load(Ordering::Relaxed);
+        assert!(
+            reads >= full_check_reads(),
+            "{name}: bitfield trusted, {reads} reads"
+        );
+        assert!(
+            observed.writes.load(Ordering::Relaxed) > 0,
+            "{name}: nothing re-downloaded"
+        );
+        assert_eq!(observed.corrupt_writes.load(Ordering::Relaxed), 0);
+        assert_identical_dir(&fx, out.path());
+        stop_client(s, h).await;
+    }
 }

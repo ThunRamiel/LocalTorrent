@@ -61,7 +61,39 @@ impl DiskBackedBitV {
             .await
             .with_context(|| format!("error opening {filename:?}"))?;
 
+        let name = filename.clone();
+        let mut failed = false;
+        Ok(Self::with_writer(bv, filename, spawner, move |bytes| {
+            // Upstream behavior: after a failed write the file is gone, stop writing.
+            if failed {
+                return Ok(());
+            }
+            if let Err(e) = file.pwrite_all(0, bytes) {
+                failed = true;
+                if let Err(e) = std::fs::remove_file(&name) {
+                    tracing::error!(filename=?name, "error removing bitv: {e:#}");
+                }
+                return Err(e.context("error writing to bitv"));
+            }
+            if let Err(e) = file.sync_all() {
+                tracing::error!(filename=?name, "error fsyncing bitv: {e:#}");
+            }
+            Ok(())
+        }))
+    }
+
+    /// The flusher with a custom writer (LocalTorrent E6). `bv` must be what the file holds.
+    /// A snapshot equal to the last one written is skipped: dropping an unchanged bitv must
+    /// not write it back (e.g. after `BitVFactory::clear` rejected it). An `Err` from
+    /// `write` is logged and the next snapshot is tried.
+    pub(crate) fn with_writer(
+        bv: BitBox<u8, Msb0>,
+        filename: PathBuf,
+        spawner: BlockingSpawner,
+        mut write: impl FnMut(&[u8]) -> anyhow::Result<()> + Send + 'static,
+    ) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DiskFlushRequest>();
+        let mut written = bv.clone();
         librqbit_core::spawn_utils::spawn(
             debug_span!("diskbitv-flusher", ?filename),
             format!("DiskBackedBitV::flusher {filename:?}"),
@@ -73,32 +105,23 @@ impl DiskBackedBitV {
                     while let Ok(r) = rx.try_recv() {
                         req = r;
                     }
-
-                    if let Err(e) = spawner
-                        .block_in_place_with_semaphore(|| {
-                            file.pwrite_all(0, req.snapshot.as_raw_slice())
-                        })
-                        .await
-                    {
-                        tracing::error!(?filename, "error writing to bitv: {e:#}");
-                        if let Err(e) = tokio::fs::remove_file(&filename).await {
-                            tracing::error!(?filename, "error removing bitv: {e:#}");
-                        }
-                        break;
+                    if req.snapshot == written {
+                        continue;
                     }
 
-                    if let Err(e) = spawner
-                        .block_in_place_with_semaphore(|| file.sync_all())
+                    match spawner
+                        .block_in_place_with_semaphore(|| write(req.snapshot.as_raw_slice()))
                         .await
                     {
-                        tracing::error!(?filename, "error fsyncing bitv: {e:#}");
+                        Ok(()) => written = req.snapshot,
+                        Err(e) => tracing::error!(?filename, "{e:#}"),
                     }
                 }
 
                 Ok::<_, anyhow::Error>(())
             },
         );
-        Ok(Self { bv, flush_tx: tx })
+        Self { bv, flush_tx: tx }
     }
 }
 

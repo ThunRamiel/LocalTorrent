@@ -445,6 +445,12 @@ pub struct SessionOptions {
     /// all remembered torrents will continue where they left off.
     pub persistence: Option<SessionPersistenceConfig>,
 
+    /// Where fastresume bitfields live (LocalTorrent E6), e.g. a `FileBitVFactory`.
+    /// Used only when `fastresume` is true; then it takes precedence over the store derived
+    /// from `persistence`. Ignored when `fastresume` is false (every start runs a full check).
+    /// Meant for `persistence: None`: deleting a torrent clears its bitfield only in that case.
+    pub bitv_factory: Option<Arc<dyn BitVFactory>>,
+
     /// The peer ID to use. If not specified, a random one will be generated.
     pub peer_id: Option<Id20>,
 
@@ -500,6 +506,7 @@ impl Default for SessionOptions {
             disable_trackers: false,
             fastresume: false,
             persistence: None,
+            bitv_factory: None,
             peer_id: None,
             listen: None,
             connect: None,
@@ -697,9 +704,14 @@ impl Session {
                     .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET),
             );
 
-            let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
+            let (persistence, mut bitv_factory) = persistence_factory(&opts, spawner.clone())
                 .await
                 .context("error initializing session persistence store")?;
+            if opts.fastresume
+                && let Some(f) = &opts.bitv_factory
+            {
+                bitv_factory = f.clone();
+            }
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
             let proxy_config = match proxy_url {
@@ -1506,6 +1518,9 @@ impl Session {
             } else {
                 debug!(?id, "deleted torrent from persistence database")
             }
+        } else if let Err(e) = self.bitv_factory.clear(removed.info_hash().into()).await {
+            // A stale bitfield would be offered to a later re-add of the same torrent.
+            warn!(?id, "error clearing fastresume bitfield: {e:#}");
         }
 
         match (storage, delete_files) {

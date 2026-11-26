@@ -115,17 +115,18 @@ impl TorrentStateInitializing {
                 );
                 let mut queue = hp.as_slice().to_owned();
 
-                // Validate at least one piece from each file, if we claim we have it.
+                // Validate the first and the last claimed piece of each file. LocalTorrent E6:
+                // the last one makes a file deleted or truncated while we were stopped fail
+                // the check (a short read is an error), whatever its claimed pieces are.
                 for fi in self.metadata.file_infos.iter() {
                     let prange = fi.piece_range_usize();
                     let offset = prange.start;
-                    for piece_id in hp
-                        .as_slice()
-                        .get(fi.piece_range_usize())
+                    let claimed = hp.as_slice().get(fi.piece_range_usize());
+                    for piece_id in claimed
+                        .and_then(|s| s.first_one())
                         .into_iter()
-                        .flat_map(|s| s.iter_ones())
+                        .chain(claimed.and_then(|s| s.last_one()))
                         .map(|pid| pid + offset)
-                        .take(1)
                     {
                         to_validate.set(piece_id, true);
                         queue.set(piece_id, false);
@@ -154,7 +155,8 @@ impl TorrentStateInitializing {
                     })
                     .enumerate()
                 {
-                    if fo.check_piece(piece_id).is_err() {
+                    // LocalTorrent E6: a hash mismatch is Ok(false), upstream only caught Err.
+                    if !matches!(fo.check_piece(piece_id), Ok(true)) {
                         return true;
                     }
 
@@ -176,7 +178,7 @@ impl TorrentStateInitializing {
                 info_hash = ?self.shared.info_hash,
                 "data corrupted, ignoring fastresume data"
             );
-            if let Err(e) = bitv_factory.clear(self.shared.id.into()).await {
+            if let Err(e) = bitv_factory.clear(self.shared.info_hash.into()).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
             }
             self.checked_bytes.store(0, Ordering::Relaxed);

@@ -1,10 +1,12 @@
 use std::{
     fs::OpenOptions,
     io::IoSlice,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 use anyhow::Context;
+use librqbit_core::lengths::ValidPieceIndex;
 use tracing::warn;
 
 use crate::{
@@ -30,6 +32,7 @@ impl StorageFactory for FilesystemStorageFactory {
         Ok(FilesystemStorage {
             output_folder: shared.options.output_folder.clone(),
             opened_files: Default::default(),
+            piece_ranges: Default::default(),
         })
     }
 
@@ -41,6 +44,8 @@ impl StorageFactory for FilesystemStorageFactory {
 pub struct FilesystemStorage {
     pub(crate) output_folder: PathBuf,
     pub(crate) opened_files: Vec<OpenedFile>,
+    /// Per file (same index as `opened_files`): the pieces it overlaps, empty for padding.
+    piece_ranges: Vec<Range<u32>>,
 }
 
 impl FilesystemStorage {
@@ -53,6 +58,7 @@ impl FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            piece_ranges: self.piece_ranges.clone(),
         })
     }
 }
@@ -106,6 +112,7 @@ impl TorrentStorage for FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            piece_ranges: self.piece_ranges.clone(),
         }))
     }
 
@@ -164,6 +171,76 @@ impl TorrentStorage for FilesystemStorage {
         }
 
         self.opened_files = files;
+        self.piece_ranges = metadata
+            .file_infos
+            .iter()
+            .map(|fi| {
+                if fi.attrs.padding {
+                    0..0
+                } else {
+                    fi.piece_range.clone()
+                }
+            })
+            .collect();
         Ok(())
+    }
+
+    // LocalTorrent E6: the piece's bytes reach stable storage before Core marks it as had,
+    // so a flushed have-bit never claims data a power loss could take back.
+    fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
+        for (file_id, range) in self.piece_ranges.iter().enumerate() {
+            if range.contains(&piece_index.get()) {
+                self.opened_files[file_id]
+                    .lock_read()?
+                    .sync_data()
+                    .with_context(|| {
+                        format!("error syncing file {file_id} (piece {piece_index})")
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+
+    use librqbit_core::lengths::Lengths;
+
+    use super::*;
+
+    // Observes the sync itself: FlushFileBuffers fails on a handle without write access,
+    // so on_piece_completed() fails exactly for the pieces that overlap the read-only file.
+    // (Unix allows fsync on a read-only fd, so this only works on Windows.)
+    #[cfg(windows)]
+    #[test]
+    fn test_on_piece_completed_syncs_overlapping_files() {
+        let dir = tempfile::TempDir::with_prefix("fs_sync").unwrap();
+        let open = |name: &str, write: bool| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let f = OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(&path)
+                .unwrap();
+            OpenedFile::new(path, f)
+        };
+        let storage = FilesystemStorage {
+            output_folder: dir.path().to_owned(),
+            opened_files: vec![open("a", true), open("b", false), OpenedFile::new_dummy()],
+            // b overlaps pieces 1-2; the padding file (dummy) overlaps none.
+            piece_ranges: vec![0..2, 1..3, 0..0],
+        };
+        let lengths = Lengths::new(4 * 16384, 16384).unwrap();
+        let piece = |i| lengths.validate_piece_index(i).unwrap();
+
+        storage.on_piece_completed(piece(0)).unwrap();
+        for i in [1, 2] {
+            let e = storage.on_piece_completed(piece(i)).unwrap_err();
+            assert!(format!("{e:#}").contains("error syncing file 1"), "{e:#}");
+        }
+        storage.on_piece_completed(piece(3)).unwrap();
     }
 }

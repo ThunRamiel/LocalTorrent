@@ -645,6 +645,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         dht,
         // This will be overridden by "server start" below if needed.
         persistence: None,
+        bitv_factory: None,
         peer_id: None,
         listen,
         connect: Some(ConnectionOptions {
