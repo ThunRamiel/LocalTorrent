@@ -190,6 +190,23 @@ impl TorrentStateInitializing {
         Some(hp)
     }
 
+    /// Syncs every file with a claimed piece, via `on_piece_completed` on its first piece
+    /// (the storage syncs each file a piece overlaps).
+    fn sync_claimed_files(&self, have_pieces: &BF) -> anyhow::Result<()> {
+        for fi in self.metadata.file_infos.iter() {
+            if fi.attrs.padding || !have_pieces[fi.piece_range_usize()].any() {
+                continue;
+            }
+            let piece = self
+                .metadata
+                .lengths()
+                .validate_piece_index(fi.piece_range.start)
+                .context("bug: invalid piece index")?;
+            self.files.on_piece_completed(piece)?;
+        }
+        Ok(())
+    }
+
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self
@@ -225,6 +242,13 @@ impl TorrentStateInitializing {
                             .initial_check(&self.checked_bytes, &self.pause_requested)
                     })
                     .await?;
+                // LocalTorrent E6: the check may have read data that is only in the page cache
+                // (a crashed run, or a failed writeback). Make it durable before claiming it.
+                self.shared
+                    .spawner
+                    .block_in_place_with_semaphore(|| self.sync_claimed_files(&have_pieces))
+                    .await
+                    .context("error syncing checked data")?;
                 bitv_factory
                     .store_initial_check(id, have_pieces)
                     .await

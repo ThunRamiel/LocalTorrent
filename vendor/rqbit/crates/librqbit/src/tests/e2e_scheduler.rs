@@ -958,3 +958,37 @@ async fn test_e6_data_changed_while_stopped() {
         stop_client(s, h).await;
     }
 }
+
+/// LocalTorrent E6: a full check syncs every file it found data in (one
+/// `on_piece_completed` per file, on its first piece) before the result is stored, and a
+/// failed sync fails the torrent.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e6_full_check_syncs_claimed_files() {
+    let fx = fixture(&[]).await;
+    let seed = |fail: bool| {
+        let observed = Arc::new(Observed::default());
+        observed.fail_completion.store(fail, Ordering::Relaxed);
+        let factory = CheckingFactory {
+            source_dir: fx.source.path().to_owned(),
+            observed: observed.clone(),
+        };
+        let fut = start_server(
+            fx.torrent.clone(),
+            fx.source.path(),
+            0,
+            Some(factory.boxed()),
+        );
+        async move { (fut.await, observed) }
+    };
+
+    let (res, observed) = seed(false).await;
+    res.unwrap();
+    let first_pieces: Vec<u32> = (0..NUM_FILES)
+        .map(|f| (f * FILE_LEN / PIECE_LEN as usize) as u32)
+        .collect();
+    assert_eq!(*observed.completed.lock().unwrap(), first_pieces);
+
+    let (res, _) = seed(true).await;
+    let e = format!("{:#}", res.err().expect("sync failure ignored"));
+    assert!(e.contains("injected on_piece_completed failure"), "{e}");
+}

@@ -1,10 +1,14 @@
 use std::{
+    collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, bail};
 use bitvec::vec::BitVec;
+use librqbit_core::hash_id::Id20;
+use parking_lot::Mutex;
 use sha1w::{ISha1, Sha1};
 use tracing::{debug, warn};
 
@@ -55,9 +59,15 @@ impl BitVFactory for NonPersistentBitVFactory {
 /// or the new bitfield. A missing, unreadable, short or corrupt file loads as `None`, which
 /// makes the torrent run a full check; the bitfield length is then validated against the
 /// torrent's piece count on load (`validate_fastresume`).
+///
+/// Each info hash has a generation, bumped by `clear` and `store_initial_check`. A bitv
+/// writes only while its generation is current, checked under the same lock as the write,
+/// so a dropped torrent's final flush can neither resurrect a cleared file nor overwrite a
+/// newer torrent's fresh check.
 pub struct FileBitVFactory {
     folder: PathBuf,
     spawner: BlockingSpawner,
+    generations: Arc<Mutex<HashMap<Id20, u64>>>,
 }
 
 impl FileBitVFactory {
@@ -67,21 +77,37 @@ impl FileBitVFactory {
         Ok(Self {
             folder,
             spawner: BlockingSpawner::new(1),
+            generations: Default::default(),
         })
     }
 
-    fn path(&self, id: TorrentIdOrHash) -> anyhow::Result<PathBuf> {
+    fn hash(id: TorrentIdOrHash) -> anyhow::Result<Id20> {
         match id {
-            TorrentIdOrHash::Hash(h) => Ok(self.folder.join(format!("{}.bitv", h.as_string()))),
+            TorrentIdOrHash::Hash(h) => Ok(h),
             TorrentIdOrHash::Id(id) => bail!("FileBitVFactory needs an info hash, got id {id}"),
         }
     }
 
-    fn open(&self, path: PathBuf, bv: BF) -> Box<dyn BitV> {
+    fn path(&self, h: Id20) -> PathBuf {
+        self.folder.join(format!("{}.bitv", h.as_string()))
+    }
+
+    fn generation(&self, h: Id20) -> u64 {
+        self.generations.lock().get(&h).copied().unwrap_or(0)
+    }
+
+    fn open(&self, h: Id20, generation: u64, bv: BF) -> Box<dyn BitV> {
+        let path = self.path(h);
         let p = path.clone();
+        let generations = self.generations.clone();
         // On error the previous file is still a consistent (older) state; the flusher logs
         // and retries with the next snapshot.
         DiskBackedBitV::with_writer(bv, path, self.spawner.clone(), move |bytes| {
+            let g = generations.lock();
+            if g.get(&h).copied().unwrap_or(0) != generation {
+                debug!(?p, "bitfield cleared or replaced, dropping stale flush");
+                return Ok(());
+            }
             write_bitv_atomic(&p, bytes).context("previous bitfield kept")
         })
         .into_dyn()
@@ -123,7 +149,10 @@ fn write_bitv_atomic(path: &Path, bits: &[u8]) -> anyhow::Result<()> {
 #[async_trait::async_trait]
 impl BitVFactory for FileBitVFactory {
     async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>> {
-        let path = self.path(id)?;
+        let h = Self::hash(id)?;
+        let path = self.path(h);
+        // Captured before the read: a clear after it makes this bitv stale.
+        let generation = self.generation(h);
         let buf = match tokio::fs::read(&path).await {
             Ok(buf) => buf,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -147,17 +176,23 @@ impl BitVFactory for FileBitVFactory {
             return Ok(None);
         }
         let bv = BitVec::from_vec(bits.to_vec()).into_boxed_bitslice();
-        Ok(Some(self.open(path, bv)))
+        Ok(Some(self.open(h, generation, bv)))
     }
 
     async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
-        let path = self.path(id)?;
-        match tokio::fs::remove_file(&path).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("error removing {path:?}"))
+        let h = Self::hash(id)?;
+        let path = self.path(h);
+        // No semaphore needed: the lock alone orders this against flushes, which hold it.
+        self.spawner.block_in_place(|| {
+            let mut g = self.generations.lock();
+            *g.entry(h).or_default() += 1;
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| format!("error removing {path:?}"))
+                }
+                _ => Ok(()),
             }
-            _ => Ok(()),
-        }
+        })
     }
 
     async fn store_initial_check(
@@ -165,17 +200,24 @@ impl BitVFactory for FileBitVFactory {
         id: TorrentIdOrHash,
         b: BF,
     ) -> anyhow::Result<Box<dyn BitV>> {
-        let path = self.path(id)?;
-        self.spawner
-            .block_in_place_with_semaphore(|| write_bitv_atomic(&path, b.as_raw_slice()))
+        let h = Self::hash(id)?;
+        let path = self.path(h);
+        let generation = self
+            .spawner
+            .block_in_place_with_semaphore(|| {
+                let mut g = self.generations.lock();
+                let generation = g.entry(h).or_default();
+                *generation += 1;
+                write_bitv_atomic(&path, b.as_raw_slice()).map(|()| *generation)
+            })
             .await?;
-        Ok(self.open(path, b))
+        Ok(self.open(h, generation, b))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use librqbit_core::hash_id::Id20;
+    use std::time::Duration;
 
     use super::*;
 
@@ -197,7 +239,7 @@ mod tests {
             .store_initial_check(id(), bf(&[0b1000_0000, 0]))
             .await
             .unwrap();
-        let path = f.path(id()).unwrap();
+        let path = f.path(Id20::new([7; 20]));
         assert_eq!(
             path.file_name().unwrap(),
             "0707070707070707070707070707070707070707.bitv"
@@ -237,7 +279,7 @@ mod tests {
         let dir = tempfile::TempDir::with_prefix("file_bitv").unwrap();
         let f = FileBitVFactory::new(dir.path().to_owned()).unwrap();
         drop(f.store_initial_check(id(), bf(&[0xff; 4])).await.unwrap());
-        let path = f.path(id()).unwrap();
+        let path = f.path(Id20::new([7; 20]));
         let good = std::fs::read(&path).unwrap();
         assert_eq!(good.len(), 4 + 20);
 
@@ -248,5 +290,47 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             assert!(f.load(id()).await.unwrap().is_none(), "trusted {bad:?}");
         }
+    }
+
+    // Session::delete drops the torrent (its bitv queues a final flush), then clears. The flush
+    // must not bring the file back, nor overwrite the fresh check of a re-added torrent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_file_bitv_stale_flush_is_dropped() {
+        let dir = tempfile::TempDir::with_prefix("file_bitv").unwrap();
+        let f = FileBitVFactory::new(dir.path().to_owned()).unwrap();
+        let path = f.path(Id20::new([7; 20]));
+        let on_disk = || {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| verified_bitv(&b).map(<[u8]>::to_vec))
+        };
+        let sem = f.spawner.semaphore();
+        // Holding the flusher's only permit keeps a flush pending; tokio's semaphore is FIFO,
+        // so re-acquiring after the release returns only once that flush ran.
+        let settle = |permit: tokio::sync::OwnedSemaphorePermit| {
+            let sem = sem.clone();
+            async move {
+                drop(permit);
+                drop(sem.acquire().await.unwrap());
+            }
+        };
+
+        let mut old = f.store_initial_check(id(), bf(&[0x80, 0])).await.unwrap();
+        let mut also_old = f.load(id()).await.unwrap().unwrap();
+        old.as_slice_mut().set(15, true);
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(100)).await; // the flush waits on the permit
+        f.clear(id()).await.unwrap();
+        settle(permit).await;
+        assert_eq!(on_disk(), None, "cleared bitfield resurrected");
+
+        drop(f.store_initial_check(id(), bf(&[0x40, 0])).await.unwrap());
+        also_old.as_slice_mut().set(15, true);
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        drop(also_old);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settle(permit).await;
+        assert_eq!(on_disk().unwrap(), [0x40, 0], "fresh check overwritten");
     }
 }
