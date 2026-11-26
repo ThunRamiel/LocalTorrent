@@ -1,0 +1,564 @@
+//! Scheduler spike: end-to-end tests of `PieceScheduler` decisions against local seeders.
+//!
+//! Correctness is checked by comparing every downloaded file byte-for-byte with its source.
+#![allow(clippy::cast_possible_truncation)]
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, bail};
+use bytes::Bytes;
+use tokio::time::{interval, timeout};
+use tracing::info;
+
+use crate::{
+    AddTorrent, AddTorrentOptions, ManagedTorrentShared, Session, SessionOptions, create_torrent,
+    listen::{ListenerMode, ListenerOptions},
+    scheduler::{
+        DefaultScheduler, PieceScheduler, SchedulerContext, SchedulerDecision, ValidPieceIndex,
+    },
+    spawn_utils::BlockingSpawner,
+    storage::{
+        StorageFactory, StorageFactoryExt, TorrentStorage, filesystem::FilesystemStorageFactory,
+    },
+    tests::test_util::{
+        TestPeerMetadata, create_default_random_dir_with_torrents, setup_test_logging,
+    },
+    torrent_state::{
+        ManagedTorrentHandle, TorrentMetadata,
+        live::peer::stats::snapshot::{PeerStatsFilter, PeerStatsFilterState},
+    },
+};
+
+const PIECE_LEN: u32 = 32768;
+const NUM_FILES: usize = 4;
+const FILE_LEN: usize = 2_000_000; // uneven: pieces cross file boundaries
+
+// ---------------------------------------------------------------------------
+// Checking storage: wraps the filesystem storage, compares every written block
+// with the source data and records piece completions. Public storage API only.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Observed {
+    corrupt_writes: AtomicU64,
+    writes: AtomicU64,
+    first_write_at: Mutex<Option<Instant>>,
+    completed: Mutex<Vec<u32>>,
+}
+
+#[derive(Clone)]
+struct CheckingFactory {
+    source_dir: PathBuf,
+    observed: Arc<Observed>,
+}
+
+impl StorageFactory for CheckingFactory {
+    type Storage = CheckingStorage;
+
+    fn create(
+        &self,
+        shared: &ManagedTorrentShared,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Self::Storage> {
+        let sources = metadata
+            .file_infos
+            .iter()
+            .map(|f| std::fs::read(self.source_dir.join(&f.relative_filename)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(CheckingStorage {
+            inner: Box::new(FilesystemStorageFactory::default().create(shared, metadata)?),
+            sources: Arc::new(sources),
+            observed: self.observed.clone(),
+        })
+    }
+
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        self.clone().boxed()
+    }
+}
+
+struct CheckingStorage {
+    inner: Box<dyn TorrentStorage>,
+    sources: Arc<Vec<Vec<u8>>>,
+    observed: Arc<Observed>,
+}
+
+impl TorrentStorage for CheckingStorage {
+    fn init(
+        &mut self,
+        shared: &ManagedTorrentShared,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<()> {
+        self.inner.init(shared, metadata)
+    }
+
+    fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        self.inner.pread_exact(file_id, offset, buf)
+    }
+
+    fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        let o = &self.observed;
+        o.writes.fetch_add(1, Ordering::Relaxed);
+        o.first_write_at
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+        let src = &self.sources[file_id][offset as usize..offset as usize + buf.len()];
+        if src != buf {
+            o.corrupt_writes.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.pwrite_all(file_id, offset, buf)
+    }
+
+    fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        self.inner.remove_file(file_id, filename)
+    }
+
+    fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
+        self.inner.remove_directory_if_empty(path)
+    }
+
+    fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.inner.ensure_file_length(file_id, length)
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        Ok(Box::new(CheckingStorage {
+            inner: self.inner.take()?,
+            sources: self.sources.clone(),
+            observed: self.observed.clone(),
+        }))
+    }
+
+    fn on_piece_completed(&self, piece: ValidPieceIndex) -> anyhow::Result<()> {
+        self.observed.completed.lock().unwrap().push(piece.get());
+        self.inner.on_piece_completed(piece)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    source: tempfile::TempDir,
+    torrent: Bytes,
+    peers: Vec<SocketAddr>,
+    _servers: Vec<Arc<Session>>,
+}
+
+async fn fixture(server_ids: &[u8]) -> Fixture {
+    setup_test_logging();
+    let source = create_default_random_dir_with_torrents(NUM_FILES, FILE_LEN, Some("rqbit_sched"));
+    let torrent = create_torrent(
+        source.path(),
+        crate::CreateTorrentOptions {
+            piece_length: Some(PIECE_LEN),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap()
+    .as_bytes()
+    .unwrap();
+
+    let mut peers = Vec::new();
+    let mut servers = Vec::new();
+    for &id in server_ids {
+        let (s, addr) = start_server(torrent.clone(), source.path(), id)
+            .await
+            .unwrap();
+        peers.push(addr);
+        servers.push(s);
+    }
+    Fixture {
+        source,
+        torrent,
+        peers,
+        _servers: servers,
+    }
+}
+
+/// A seeder. Odd `server_id`s inject faults (5% garbage chunks, 5% disconnects),
+/// see `TestPeerMetadata`.
+async fn start_server(
+    torrent: Bytes,
+    dir: &Path,
+    server_id: u8,
+) -> anyhow::Result<(Arc<Session>, SocketAddr)> {
+    let mut peer_id = TestPeerMetadata {
+        server_id,
+        max_random_sleep_ms: 0,
+    }
+    .as_peer_id();
+    // Upstream as_peer_id() overwrites its own "test" marker with random bytes, so
+    // fault injection never activates. Restore the marker here (test-local fix).
+    peer_id.0[15..19].copy_from_slice(b"test");
+    assert_eq!(TestPeerMetadata::from_peer_id(peer_id).server_id, server_id);
+    let session = Session::new_with_opts(
+        std::env::temp_dir().join("does_not_exist"),
+        SessionOptions {
+            dht: None,
+            peer_id: Some(peer_id),
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let h = session
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(dir.to_str().unwrap().to_owned()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("into_handle")?;
+    timeout(Duration::from_secs(30), async {
+        let mut tick = interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            let live = h.with_state(|s| match s {
+                crate::ManagedTorrentState::Initializing(_) => Ok(false),
+                crate::ManagedTorrentState::Live(l) if l.is_finished() => Ok(true),
+                crate::ManagedTorrentState::Error(e) => bail!("server error: {e:#}"),
+                _ => bail!("server in unexpected state"),
+            })?;
+            if live {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    let addr = session.listen_addr().context("listen_addr")?;
+    Ok((session, addr))
+}
+
+struct Download {
+    session: Arc<Session>,
+    handle: ManagedTorrentHandle,
+    out: tempfile::TempDir,
+    observed: Arc<Observed>,
+    elapsed: Duration,
+}
+
+async fn download(fx: &Fixture, scheduler: Arc<dyn PieceScheduler>) -> Download {
+    let out = tempfile::TempDir::with_prefix("rqbit_sched_client").unwrap();
+    let observed = Arc::new(Observed::default());
+    let session = Session::new_with_opts(
+        out.path().to_owned(),
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let start = Instant::now();
+    let handle = session
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(fx.torrent.clone()),
+            Some(AddTorrentOptions {
+                initial_peers: Some(fx.peers.clone()),
+                output_folder: Some(out.path().to_str().unwrap().to_owned()),
+                storage_factory: Some(
+                    CheckingFactory {
+                        source_dir: fx.source.path().to_owned(),
+                        observed: observed.clone(),
+                    }
+                    .boxed(),
+                ),
+                scheduler: Some(scheduler),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    timeout(Duration::from_secs(120), handle.wait_until_completed())
+        .await
+        .expect("download timed out")
+        .expect("download failed");
+    Download {
+        session,
+        handle,
+        out,
+        observed,
+        elapsed: start.elapsed(),
+    }
+}
+
+impl Download {
+    fn assert_identical(&self, fx: &Fixture) {
+        for f in 0..NUM_FILES {
+            let name = format!("{f}.data");
+            let src = std::fs::read(fx.source.path().join(&name)).unwrap();
+            let got = std::fs::read(self.out.path().join(&name)).unwrap();
+            assert!(src == got, "{name} differs from source");
+        }
+    }
+
+    fn rejected(&self) -> u64 {
+        let live = self.handle.live().expect("torrent should be live");
+        let g = live.lock_read("test rejected");
+        g.get_pieces().unwrap().scheduler_rejected()
+    }
+
+    /// (connections, errors) summed over all peers we ever had.
+    fn peer_counters(&self) -> (u32, u32) {
+        let live = self.handle.live().expect("torrent should be live");
+        let snap = live.per_peer_stats_snapshot(PeerStatsFilter {
+            state: PeerStatsFilterState::All,
+        });
+        snap.peers.values().fold((0, 0), |(c, e), p| {
+            (
+                c + p.counters.connections + p.counters.incoming_connections,
+                e + p.counters.errors,
+            )
+        })
+    }
+
+    fn completed(&self) -> Vec<u32> {
+        self.observed.completed.lock().unwrap().clone()
+    }
+}
+
+fn total_pieces() -> u32 {
+    ((NUM_FILES * FILE_LEN) as u32).div_ceil(PIECE_LEN)
+}
+
+// ---------------------------------------------------------------------------
+// Test schedulers
+// ---------------------------------------------------------------------------
+
+/// Always reserves the highest-index queued piece the peer has; records proposals.
+#[derive(Default)]
+struct Reverse {
+    proposals: Mutex<Vec<u32>>,
+}
+
+impl PieceScheduler for Reverse {
+    fn select(&self, ctx: &SchedulerContext<'_>) -> SchedulerDecision {
+        match ctx
+            .queued
+            .iter()
+            .filter(|p| (ctx.peer_has_piece)(**p))
+            .max_by_key(|p| p.get())
+        {
+            Some(p) => {
+                self.proposals.lock().unwrap().push(p.get());
+                SchedulerDecision::Reserve(*p)
+            }
+            None => SchedulerDecision::Default,
+        }
+    }
+}
+
+/// Always proposes something invalid: steal a queued piece, or reserve an in-flight one.
+#[derive(Default)]
+struct AlwaysInvalid {
+    calls: AtomicU64,
+}
+
+impl PieceScheduler for AlwaysInvalid {
+    fn select(&self, ctx: &SchedulerContext<'_>) -> SchedulerDecision {
+        let n = self.calls.fetch_add(1, Ordering::Relaxed);
+        if let (true, Some((p, _, _))) = (n.is_multiple_of(2), ctx.inflight.iter().next()) {
+            return SchedulerDecision::Reserve(p); // in flight → not queued → invalid
+        }
+        match ctx.queued.first() {
+            Some(p) => SchedulerDecision::Steal(*p), // queued → not in flight → invalid
+            None => SchedulerDecision::Default,
+        }
+    }
+}
+
+/// Returns Nothing for `pause` after its first call, then Default.
+struct PauseThenDefault {
+    pause: Duration,
+    first_call: Mutex<Option<Instant>>,
+    first_default: Mutex<Option<Instant>>,
+    nothing_calls: AtomicU64,
+}
+
+impl PauseThenDefault {
+    fn new(pause: Duration) -> Self {
+        Self {
+            pause,
+            first_call: Mutex::new(None),
+            first_default: Mutex::new(None),
+            nothing_calls: AtomicU64::new(0),
+        }
+    }
+
+    /// Time from the first select() to the first Default decision.
+    fn resume_after(&self) -> Duration {
+        let a = self.first_call.lock().unwrap().unwrap();
+        let b = self.first_default.lock().unwrap().unwrap();
+        b - a
+    }
+}
+
+impl PieceScheduler for PauseThenDefault {
+    fn select(&self, _ctx: &SchedulerContext<'_>) -> SchedulerDecision {
+        let now = Instant::now();
+        let first = *self.first_call.lock().unwrap().get_or_insert(now);
+        if now - first < self.pause {
+            self.nothing_calls.fetch_add(1, Ordering::Relaxed);
+            return SchedulerDecision::Nothing;
+        }
+        self.first_default.lock().unwrap().get_or_insert(now);
+        SchedulerDecision::Default
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (numbering follows the spike plan, section 7)
+// ---------------------------------------------------------------------------
+
+/// 10. DefaultScheduler downloads a byte-identical copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spike_e2e_default_scheduler_identical() {
+    let fx = fixture(&[0, 2, 4, 6]).await;
+    let d = download(&fx, Arc::new(DefaultScheduler)).await;
+    d.assert_identical(&fx);
+    assert_eq!(d.rejected(), 0);
+    assert_eq!(d.observed.corrupt_writes.load(Ordering::Relaxed), 0);
+    info!(elapsed = ?d.elapsed, "spike e2e default");
+}
+
+/// 11. A reverse scheduler really drives the reservation order.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spike_e2e_reverse_scheduler_drives_order() {
+    let fx = fixture(&[0, 2, 4, 6]).await;
+    let s = Arc::new(Reverse::default());
+    let d = download(&fx, s.clone()).await;
+    d.assert_identical(&fx);
+    // Every proposal was accepted, so the reservation order is the proposal order.
+    assert_eq!(d.rejected(), 0);
+    let proposals = s.proposals.lock().unwrap().clone();
+    let total = total_pieces();
+    assert_eq!(proposals.first(), Some(&(total - 1)));
+    assert!(
+        proposals.windows(2).all(|w| w[0] > w[1]),
+        "with healthy seeders, reservations must be strictly descending"
+    );
+    // The effect is visible in what completes first.
+    let completed = d.completed();
+    let first10 = &completed[..10];
+    assert!(
+        first10.iter().all(|&p| p >= total / 2),
+        "first completed pieces should be from the top half: {first10:?}"
+    );
+    info!(proposals = proposals.len(), ?first10, "spike e2e reverse");
+}
+
+/// 12. Invalid decisions are rejected and do not corrupt the download.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spike_e2e_invalid_decisions_harmless() {
+    let fx = fixture(&[0, 2, 4, 6]).await;
+    let s = Arc::new(AlwaysInvalid::default());
+    let d = download(&fx, s.clone()).await;
+    d.assert_identical(&fx);
+    let rejected = d.rejected();
+    assert!(rejected > 0);
+    info!(
+        rejected,
+        calls = s.calls.load(Ordering::Relaxed),
+        "spike e2e invalid"
+    );
+}
+
+/// 13. Corrupted pieces are caught by the (unchanged) hash check and re-downloaded,
+/// while a custom scheduler is active.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spike_e2e_hash_verification_with_scheduler() {
+    // Fault injection is probabilistic and a download takes well under a second, so a
+    // single attempt may see no corrupt block. Every attempt is fully verified; we stop at
+    // the first attempt in which corrupt blocks actually arrived.
+    for attempt in 1..=10 {
+        // Odd ids send garbage for 5% of chunks; even ids keep the download completable.
+        let fx = fixture(&[1, 3, 5, 7, 0, 2]).await;
+        let d = download(&fx, Arc::new(Reverse::default())).await;
+        d.assert_identical(&fx);
+        let completed = d.completed();
+        let mut uniq = completed.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len() as u32, total_pieces(), "every piece verified");
+        assert_eq!(completed.len(), uniq.len(), "no piece completed twice");
+        let corrupt = d.observed.corrupt_writes.load(Ordering::Relaxed);
+        let writes = d.observed.writes.load(Ordering::Relaxed);
+        println!(
+            "SPIKE_OBSERVATION hash attempt={attempt} corrupt_writes={corrupt} writes={writes}"
+        );
+        if corrupt > 0 {
+            return;
+        }
+    }
+    panic!("no corrupt block was delivered in 10 attempts; the hash path was not exercised");
+}
+
+/// 14. Nothing for 3s (< 10s peer read timeout): same connection, no errors, resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spike_e2e_nothing_3s_keeps_connection() {
+    let fx = fixture(&[0]).await;
+    let s = Arc::new(PauseThenDefault::new(Duration::from_secs(3)));
+    let d = download(&fx, s.clone()).await;
+    d.assert_identical(&fx);
+    let (connections, errors) = d.peer_counters();
+    let resume = s.resume_after();
+    info!(
+        connections,
+        errors,
+        ?resume,
+        nothing_calls = s.nothing_calls.load(Ordering::Relaxed),
+        elapsed = ?d.elapsed,
+        "spike e2e nothing 3s"
+    );
+    assert_eq!(connections, 1, "the same single connection must be kept");
+    assert_eq!(errors, 0);
+    // Requester retries at most every 5s: first Default within pause + 5s + 1s margin.
+    assert!(resume <= Duration::from_secs(9), "resumed after {resume:?}");
+    assert!(s.nothing_calls.load(Ordering::Relaxed) >= 1);
+}
+
+/// 15. Nothing for 15s (> 10s peer read timeout): documents the timeout behavior and
+/// checks that downloading still resumes and completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spike_e2e_nothing_15s_documents_timeout() {
+    let fx = fixture(&[0]).await;
+    let s = Arc::new(PauseThenDefault::new(Duration::from_secs(15)));
+    let d = download(&fx, s.clone()).await;
+    d.assert_identical(&fx);
+    let (connections, errors) = d.peer_counters();
+    let resume = s.resume_after();
+    // Observed behavior is reported, not asserted: see the spike report.
+    println!(
+        "SPIKE_OBSERVATION nothing_15s: connections={connections} errors={errors} \
+         resume_after={resume:?} nothing_calls={} total={:?}",
+        s.nothing_calls.load(Ordering::Relaxed),
+        d.elapsed
+    );
+    assert!(resume >= Duration::from_secs(15));
+    drop(d.session);
+}
