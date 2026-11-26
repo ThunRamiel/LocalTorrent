@@ -355,11 +355,17 @@ Verified facts:
 - The DHT listen IP is hard-coded to unspecified (`session.rs:630`).
 - HTTP trackers (reqwest) do not get an interface on Windows (`session.rs:725-728`).
 
-So **both options need vendored patches**:
-- **A.** Bind every socket (listen, outgoing TCP, uTP, DHT, UDP trackers, reqwest) to the VPN adapter's IP address.
-- **B.** Implement Windows `BindDevice` with `IP_UNICAST_IF` / `IPV6_UNICAST_IF` in a vendored `librqbit-dualstack-sockets`, plus the reqwest local address.
-
-The E7 spike estimates the patch size for each option, tests for traffic leaks with the VPN up and down, then picks one.
+**Decision (E7 spike, 2026-11-26): option A**, vendor patch 11: `SessionOptions.bind_ip: Option<IpAddr>`.
+- Every socket is bound to that IP: peer TCP listener, uTP, outgoing TCP, DHT, UDP trackers, and the reqwest client (HTTP trackers, URL fetches).
+- With an IPv4 bind IP the session is IPv4-only.
+- Session start fails if the IP is absent, or if LSD, UPnP or a proxy is enabled together with `bind_ip`. When the kill switch is on, Core turns LSD and UPnP off.
+- Windows uses the strong host model by default, so packets from the VPN IP can only leave through the VPN interface. If the VPN goes down, the address disappears and every new bind fails (fail closed).
+- Option B (`IP_UNICAST_IF`) was rejected: it needs a second vendored crate and unsafe FFI, and still needs option A for reqwest.
+- Known limits, to document for users:
+  - DNS lookups for tracker and bootstrap hostnames go through the OS resolver, so the hostnames may leave outside the VPN. qBittorrent behaves the same.
+  - If a user enables `WeakHostSend` on the physical NIC, traffic can leave through it. Core warns at startup.
+- A new VPN IP needs a new `Session`: Core recreates it.
+- The watchdog polls adapters through `network-interface`, already in Cargo.lock.
 
 **Fail closed:**
 - If an interface is configured and binding is not supported or fails, no torrent starts; we emit `network.bind_not_supported` or `network.bind_failed`.

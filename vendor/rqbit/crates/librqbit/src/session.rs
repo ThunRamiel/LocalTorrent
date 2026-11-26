@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -435,6 +435,15 @@ pub struct SessionOptions {
     /// On OSX will use IP(V6)_BOUND_IF, on Linux will use SO_BINDTODEVICE.
     pub bind_device_name: Option<String>,
 
+    /// LocalTorrent E7 (VPN kill switch): bind every socket the session opens to this local
+    /// address: TCP/uTP listeners, outgoing TCP, DHT, the UDP tracker socket and HTTP(S)
+    /// (trackers, blocklists, torrent URLs). Fails closed: session creation errors if the address
+    /// cannot be bound (e.g. it is not assigned to any adapter). With an IPv4 address the session
+    /// is IPv4-only. Unbindable features are rejected, never run unbound: set
+    /// `disable_local_service_discovery`, keep UPnP port forwarding and the proxy off.
+    /// DNS lookups go through the OS resolver and are NOT bound.
+    pub bind_ip: Option<IpAddr>,
+
     /// Disable tracker communication
     pub disable_trackers: bool,
 
@@ -503,6 +512,7 @@ impl Default for SessionOptions {
         Self {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
+            bind_ip: None,
             disable_trackers: false,
             fastresume: false,
             persistence: None,
@@ -527,6 +537,35 @@ impl Default for SessionOptions {
             client_name_and_version: None,
         }
     }
+}
+
+/// Validates `SessionOptions::bind_ip` and applies it to the listen address and `ipv4_only`.
+/// Rejects every feature whose sockets would not be bound to `ip`.
+fn check_bind_ip(opts: &mut SessionOptions, ip: IpAddr) -> anyhow::Result<()> {
+    if ip.is_unspecified() || ip.is_multicast() {
+        bail!("bind_ip {ip} must be a unicast address assigned to a local adapter");
+    }
+    if !opts.disable_local_service_discovery {
+        bail!("bind_ip is set: disable local service discovery (LAN multicast is not bound)");
+    }
+    if opts.connect.as_ref().is_some_and(|c| c.proxy_url.is_some()) {
+        bail!("bind_ip is set: a proxy is not supported (proxy connections are not bound)");
+    }
+    if let Some(listen) = opts.listen.as_mut() {
+        if listen.enable_upnp_port_forwarding {
+            bail!(
+                "bind_ip is set: disable UPnP port forwarding (SSDP and router HTTP are not bound)"
+            );
+        }
+        let requested = listen.listen_addr.ip();
+        if !requested.is_unspecified() && requested != ip {
+            bail!("bind_ip {ip} conflicts with listen address {requested}");
+        }
+        listen.listen_addr.set_ip(ip);
+    }
+    // Sockets bound to an IPv4 address cannot reach IPv6 peers; don't try.
+    opts.ipv4_only |= ip.is_ipv4();
+    Ok(())
 }
 
 fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {
@@ -598,6 +637,10 @@ impl Session {
                 warn!("uploading disabled");
             }
 
+            if let Some(ip) = opts.bind_ip {
+                check_bind_ip(&mut opts, ip)?;
+            }
+
             let bind_device = match opts.bind_device_name.as_ref() {
                 Some(name) => Some(
                     BindDevice::new_from_name(name)
@@ -630,11 +673,15 @@ impl Session {
                         dht_config.bootstrap_addrs,
                         Some(token.clone()),
                         bind_device.as_ref(),
+                        opts.bind_ip,
                     )
                     .await
                     .context("error initializing persistent DHT")?
                 } else {
-                    let listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
+                    let mut listen_addr = dht_listen_addr(dht_config.port, None, opts.ipv4_only);
+                    if let Some(ip) = opts.bind_ip {
+                        listen_addr.set_ip(ip);
+                    }
                     DhtBuilder::with_config(DhtConfig {
                         bootstrap_addrs: dht_config.bootstrap_addrs,
                         cancellation_token: Some(token.child_token()),
@@ -734,6 +781,10 @@ impl Session {
                 } else {
                     #[allow(unused_mut)]
                     let mut b = reqwest::Client::builder();
+                    // hyper-util then also drops resolved/literal addresses of the other family.
+                    if let Some(ip) = opts.bind_ip {
+                        b = b.local_address(ip);
+                    }
                     #[cfg(not(windows))]
                     if let Some(bd) = opts.bind_device_name.as_ref() {
                         b = b.interface(bd);
@@ -753,6 +804,7 @@ impl Session {
                     socks_proxy_config: proxy_config,
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
+                    bind_ip: opts.bind_ip,
                     ipv4_only: opts.ipv4_only,
                 })
                 .await
@@ -781,9 +833,10 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            let udp_tracker_client =
+                UdpTrackerClient::new(token.clone(), bind_device.as_ref(), opts.bind_ip)
+                    .await
+                    .context("error creating UDP tracker client")?;
 
             let lsd = {
                 if opts.disable_local_service_discovery {
@@ -1665,6 +1718,16 @@ impl Session {
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
         self.listen_addr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn udp_tracker_local_addr(&self) -> SocketAddr {
+        self.udp_tracker_client.local_addr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reqwest_client(&self) -> &reqwest::Client {
+        &self.reqwest_client
     }
 
     pub fn announce_port(&self) -> Option<u16> {

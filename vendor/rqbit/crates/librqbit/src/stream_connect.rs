@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use librqbit_dualstack_sockets::ConnectOpts;
@@ -64,6 +68,7 @@ pub(crate) struct StreamConnectorArgs {
     pub socks_proxy_config: Option<SocksProxyConfig>,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
+    pub bind_ip: Option<IpAddr>,
     pub ipv4_only: bool,
 }
 
@@ -132,6 +137,7 @@ pub(crate) struct StreamConnector {
     proxy_config: Option<SocksProxyConfig>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
+    bind_ip: Option<IpAddr>,
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
@@ -158,6 +164,7 @@ impl StreamConnector {
             enable_tcp: config.enable_tcp,
             utp_socket: config.utp_socket,
             bind_device: config.bind_device,
+            bind_ip: config.bind_ip,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
         })
@@ -189,6 +196,15 @@ impl StreamConnector {
         &self,
         addr: SocketAddr,
     ) -> librqbit_dualstack_sockets::Result<tokio::net::TcpStream> {
+        if let Some(ip) = self.bind_ip {
+            return self
+                .with_stat(
+                    ConnectionKind::Tcp,
+                    addr.is_ipv6(),
+                    tcp_connect_from(ip, addr),
+                )
+                .await;
+        }
         self.with_stat(
             ConnectionKind::Tcp,
             addr.is_ipv6(),
@@ -327,9 +343,44 @@ impl StreamConnector {
     }
 }
 
+/// LocalTorrent E7: outgoing TCP from `SessionOptions::bind_ip`. The upstream connector always
+/// binds the unspecified address.
+async fn tcp_connect_from(
+    ip: IpAddr,
+    addr: SocketAddr,
+) -> librqbit_dualstack_sockets::Result<tokio::net::TcpStream> {
+    use librqbit_dualstack_sockets::Error;
+    if ip.is_ipv6() != addr.is_ipv6() {
+        return Err(Error::Connect(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("peer {addr} is not reachable from bind_ip {ip}"),
+        )));
+    }
+    let sock = if ip.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()
+    } else {
+        tokio::net::TcpSocket::new_v4()
+    }
+    .map_err(Error::SocketNew)?;
+    sock.bind(SocketAddr::new(ip, 0)).map_err(Error::Bind)?;
+    sock.connect(addr).await.map_err(Error::Connect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_tcp_connect_from_refuses_other_family() {
+        let ip: IpAddr = [127, 0, 0, 2].into();
+        let err = tcp_connect_from(ip, "[::1]:1".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not reachable from bind_ip"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn test_parse_socks5() {

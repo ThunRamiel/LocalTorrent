@@ -268,8 +268,10 @@ impl UdpTrackerClient {
     pub async fn new(
         cancel_token: CancellationToken,
         bind_device: Option<&BindDevice>,
+        // LocalTorrent E7: bind to this IP instead of the unspecified dualstack address.
+        bind_ip: Option<IpAddr>,
     ) -> anyhow::Result<Self> {
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        let addr = SocketAddr::new(bind_ip.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), 0);
         let sock = UdpSocket::bind_udp(
             addr,
             librqbit_dualstack_sockets::BindOpts {
@@ -292,6 +294,11 @@ impl UdpTrackerClient {
         });
 
         Ok(client)
+    }
+
+    /// The local address of the shared UDP tracker socket.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.state.sock.bind_addr()
     }
 
     async fn run(self) -> anyhow::Result<()> {
