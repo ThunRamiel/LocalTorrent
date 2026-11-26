@@ -1,0 +1,42 @@
+﻿# Rust
+/target/
+**/target/
+
+# Node
+node_modules/
+dist/
+build/
+
+# Tauri
+src-tauri/target/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+logs/
+
+# Local databases and runtime data
+*.db
+*.db-shm
+*.db-wal
+cache/
+downloads/
+quarantine/
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
