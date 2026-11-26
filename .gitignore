@@ -40,3 +40,6 @@ Desktop.ini
 *.tmp
 *.bak
 *.swp
+
+# Tauri generated schemas
+src-tauri/gen/

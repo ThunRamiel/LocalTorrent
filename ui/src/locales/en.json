@@ -1,0 +1,32 @@
+{
+  "app": {
+    "title": "LocalTorrent",
+    "empty": "No torrents yet",
+    "emptyHint": "Add a magnet link or a .torrent file to start.",
+    "language": "Language",
+    "downloadDir": "Download folder"
+  },
+  "errors": {
+    "input.invalid": "Invalid value for {{field}}: {{reason}}",
+    "torrent.not_found": "This torrent no longer exists.",
+    "torrent.already_exists": "This torrent is already on the list.",
+    "core.metadata_timeout": "No peer sent the torrent's metadata in time. Try again later.",
+    "core.unsupported_v2_only": "BitTorrent v2-only torrents are not supported yet.",
+    "core.engine": "The torrent engine reported an error.",
+    "storage.disk_full": "The disk is full.",
+    "storage.permission_denied": "No permission to write to this location.",
+    "storage.file_locked": "The file is in use by another program.",
+    "storage.blocked_by_av": "Your antivirus blocked or removed this file.",
+    "storage.file_exists": "A file already exists at {{path}}.",
+    "storage.path_invalid": "The torrent contains an unsafe file path and was rejected.",
+    "storage.partial_delete": "{{count}} file(s) could not be deleted.",
+    "storage.io": "A disk error occurred.",
+    "network.bind_failed": "Could not use the selected network interface.",
+    "network.bind_not_supported": "Binding to a network interface is not supported on this system.",
+    "network.interface_down": "The selected network interface is down. Transfers are paused.",
+    "security.defender_unavailable": "Windows Defender is not available.",
+    "security.defender_error": "Windows Defender could not scan this file.",
+    "security.scan_failed": "The security scan failed.",
+    "internal": "Unexpected error. Details are in the log."
+  }
+}

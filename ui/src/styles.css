@@ -1,0 +1,31 @@
+/* Placeholder theme tokens for the skeleton; the design system lands with the E5 mockup. */
+:root {
+  --bg: #f6f7f8;
+  --fg: #16181d;
+  --muted: #5d6470;
+  --line: #dde1e6;
+  --danger: #b42318;
+  color-scheme: light dark;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111317;
+    --fg: #e7e9ed;
+    --muted: #9aa1ad;
+    --line: #262a31;
+    --danger: #f97066;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+.shell { min-height: 100vh; display: flex; flex-direction: column; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 16px; border-bottom: 1px solid var(--line);
+}
+.topbar h1 { font-size: 15px; font-weight: 600; margin: 0; }
+.empty { margin: auto; text-align: center; }
+.empty-title { font-size: 18px; font-weight: 600; }
+.muted { color: var(--muted); font-size: 13px; }
+.error { color: var(--danger); padding: 8px 16px; margin: 0; }

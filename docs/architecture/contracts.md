@@ -334,7 +334,7 @@ The E7 spike estimates the patch size for each option, tests for traffic leaks w
 
 | Setting | Applies |
 |---|---|
-| `downloadDir`, `language (pl/en)`, `theme (system/light/dark)` | immediately |
+| `downloadDir`, `language (system/pl/en)`, `theme (system/light/dark)` | immediately |
 | `limits { downKiBps?, upKiBps? }` | immediately (librqbit limits can change at runtime) |
 | `seeding { ratio?, minutes? }`, `queue { maxActiveDownloads, maxActiveSeeds }` (E7) | immediately |
 | `deepguard { enabled, autoScan }` (E8) | immediately |

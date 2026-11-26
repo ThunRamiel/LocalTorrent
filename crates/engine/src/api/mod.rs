@@ -1,0 +1,14 @@
+//! Types shared across modules and with the UI (contracts.md §2–§7, §13).
+//! Owned by the main session; other modules depend on these, never on each other.
+
+mod error;
+mod event;
+mod ids;
+mod settings;
+
+pub use error::{
+    ALL_CODES, CoreError, EngineError, NetworkError, SecurityError, StorageError, UiError,
+};
+pub use event::{EngineEvent, EventKind, SessionRates, StatsEntry, TorrentState, TorrentSummary};
+pub use ids::{FileIndex, QuarantineId, TorrentId};
+pub use settings::{Language, Limits, Settings, Theme};

@@ -1,0 +1,121 @@
+//! Lifecycle and backend → UI events (contracts.md §4, §6).
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+use super::TorrentId;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TorrentState {
+    FetchingMetadata,
+    Checking { paused: bool },
+    Paused,
+    Downloading,
+    Seeding,
+    Queued,
+    Completed,
+    Error { code: &'static str },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentSummary {
+    pub id: TorrentId,
+    pub name: String,
+    pub state: TorrentState,
+    pub save_path: PathBuf,
+    pub total_bytes: u64,
+    pub progress_bytes: u64,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub peers: u32,
+    pub eta_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsEntry {
+    pub id: TorrentId,
+    pub progress_bytes: u64,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub peers: u32,
+    pub eta_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRates {
+    pub down_bps: u64,
+    pub up_bps: u64,
+}
+
+/// One event on `engine://event`. `seq` grows by one per event; a gap means the
+/// UI missed something and must reload with `list_torrents`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineEvent {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum EventKind {
+    TorrentAdded(TorrentSummary),
+    TorrentRemoved {
+        id: TorrentId,
+    },
+    TorrentState {
+        id: TorrentId,
+        state: TorrentState,
+    },
+    MetadataReady {
+        id: TorrentId,
+        name: String,
+        files: Vec<String>,
+    },
+    StatsTick {
+        full: bool,
+        torrents: Vec<StatsEntry>,
+        session: SessionRates,
+    },
+    Resync,
+    Notice {
+        level: &'static str,
+        code: &'static str,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format_is_flat_and_camel_case() {
+        let id = TorrentId::parse("d016d558f3b9944505ae2a2ea87ec12749f3add9").unwrap();
+        let ev = EngineEvent {
+            seq: 7,
+            kind: EventKind::TorrentState {
+                id,
+                state: TorrentState::Checking { paused: true },
+            },
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "seq": 7,
+                "type": "torrentState",
+                "id": "d016d558f3b9944505ae2a2ea87ec12749f3add9",
+                "state": { "kind": "checking", "paused": true }
+            })
+        );
+    }
+}

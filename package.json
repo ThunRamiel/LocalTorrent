@@ -1,0 +1,13 @@
+{
+  "name": "localtorrent",
+  "private": true,
+  "license": "Apache-2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "check": "node scripts/check.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}
