@@ -194,9 +194,13 @@ async fn graceful_shutdown_flushes_the_bitfield() {
         )
         .await
         .unwrap();
-    let before = wait_for(&e, &id, WAIT, |t| t.progress_bytes >= 2 * 1024 * 1024)
-        .await
-        .progress_bytes;
+    // Downloading, not Checking: during the initial check progress_bytes counts checked bytes,
+    // and a shutdown then interrupts the check before any bitfield exists.
+    let before = wait_for(&e, &id, WAIT, |t| {
+        t.state == TorrentState::Downloading && t.progress_bytes >= 2 * 1024 * 1024
+    })
+    .await
+    .progress_bytes;
     assert!(before < s.total(), "finished before shutdown");
     e.shutdown().await.unwrap();
     let claimed = claimed_bytes(&data, &s).expect("bitfield file");

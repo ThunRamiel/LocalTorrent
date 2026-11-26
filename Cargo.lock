@@ -1442,6 +1442,7 @@ dependencies = [
  "anyhow",
  "data-encoding",
  "librqbit",
+ "network-interface",
  "rusqlite",
  "serde",
  "serde_json",

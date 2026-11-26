@@ -147,15 +147,16 @@ async fn kill_during_download_never_corrupts_data() {
             resumed.progress_bytes >= claimed,
             "restart lost verified pieces: {report:#?}"
         );
-        // Killed after progress: pieces verified before the kill are fsynced (vendor patch 6),
-        // so the restart finds them, from the bitfield (fastresume) or by the full re-check.
+        // Killed after progress: the restart finds the pieces verified before the kill, from the
+        // bitfield (fastresume) or by the full re-check. TerminateProcess keeps the OS page cache,
+        // so this does not prove fsync durability (vendor patch 6); only its unit test covers that.
         assert!(
             resumed.progress_bytes > 0,
             "restarted from zero after a kill at {killed_at} B: {report:#?}"
         );
     }
-    // Finish in-process and compare every byte: any piece claimed without its data being
-    // durable would survive to here and differ.
+    // Finish in-process and compare every byte: any piece claimed before its data was written
+    // would survive to here and differ. (A process kill, not a power loss: see above.)
     let e = engine(&data, &save, vec![s.addr]).await;
     let id = e.list()[0].id.clone();
     wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;

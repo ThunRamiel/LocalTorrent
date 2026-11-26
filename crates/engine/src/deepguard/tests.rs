@@ -4,16 +4,29 @@ use std::fs;
 
 use super::*;
 
-fn no_defender() -> Scanner {
+fn no_av() -> Scanner {
     Scanner::new(ScanOptions {
-        use_defender: false,
+        use_antivirus: false,
         ..Default::default()
     })
 }
 
+/// Tests that hand EICAR to the installed antivirus (AMSI, or a plain file on disk) run only
+/// with `LT_AV_TESTS=1`. Norton 360 runs every new executable in its sandbox with no
+/// arguments; a test binary that feeds EICAR to the AV there is quarantined as infected
+/// (NortonSvc.log: "SnxEvalSandbox() ... file was marked as infected"), and every run would
+/// raise an AV alert for the user.
+pub(super) fn av_tests_enabled() -> bool {
+    let on = std::env::var_os("LT_AV_TESTS").is_some_and(|v| v == "1");
+    if !on {
+        println!("SKIP antivirus EICAR check: set LT_AV_TESTS=1 to run it");
+    }
+    on
+}
+
 /// EICAR assembled at test time from the hex patterns of our own EICAR rule. The test binary
 /// must not carry its own copy: Norton 360 blocked it even with the bytes XOR-masked.
-fn eicar() -> Vec<u8> {
+pub(super) fn eicar() -> Vec<u8> {
     let src = yara::rule_source("eicar.yar").unwrap();
     let hex = |var: &str| -> Vec<u8> {
         let line = src
@@ -71,16 +84,19 @@ fn eicar_in_memory_is_high() {
     assert!(f[0].description.contains("EICAR"));
 }
 
-/// The EICAR bytes reach disk only deflated inside a ZIP (see `eicar()` for why).
+/// The EICAR bytes reach disk deflated inside a ZIP; still EICAR on disk, so gated too.
 #[test]
 fn eicar_inside_zip_is_malicious() {
+    if !av_tests_enabled() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("pack.zip");
     if let Err(e) = fs::write(&p, archive::tests::make_zip(&[("t/sample.com", &eicar())])) {
         println!("write refused (likely real-time antivirus): {e}");
         return;
     }
-    let report = no_defender().scan(&ScanRequest {
+    let report = no_av().scan(&ScanRequest {
         torrent_name: "av test".into(),
         files: vec![p],
     });
@@ -100,18 +116,20 @@ fn eicar_inside_zip_is_malicious() {
         .unwrap();
     assert_eq!(f.location.as_deref(), Some("pack.zip/t/sample.com"));
     assert!(r.sha256.is_some());
-    assert!(matches!(r.defender, LayerStatus::NotScanned { .. }));
+    assert!(matches!(r.antivirus, LayerStatus::NotScanned { .. }));
     assert_eq!(report.engines.rules, RULES_VERSION);
 }
 
 #[test]
-#[ignore = "writes a plain EICAR file; run with --ignored where the local AV allows it"]
 fn eicar_file_is_malicious_via_yara() {
+    if !av_tests_enabled() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let Some(p) = write_eicar(dir.path()) else {
         return;
     };
-    let report = no_defender().scan(&ScanRequest {
+    let report = no_av().scan(&ScanRequest {
         torrent_name: "av test".into(),
         files: vec![p],
     });
@@ -129,18 +147,21 @@ fn eicar_file_is_malicious_via_yara() {
     assert_eq!((f.layer, f.severity), (Layer::Yara, Severity::High));
     assert!(f.description.contains("EICAR"));
     assert!(r.sha256.is_some());
-    assert!(matches!(r.defender, LayerStatus::NotScanned { .. }));
+    assert!(matches!(r.antivirus, LayerStatus::NotScanned { .. }));
     assert_eq!(report.engines.rules, RULES_VERSION);
 }
 
+/// Plain EICAR file through the whole scanner with the installed antivirus.
 #[test]
-#[ignore = "writes a plain EICAR file; run with --ignored where the local AV allows it"]
-fn eicar_with_defender_if_available() {
-    let scanner = Scanner::new(ScanOptions::default());
-    if let Err(LayerStatus::NotScanned { detail, .. }) = &scanner.defender {
-        println!("SKIP Defender EICAR check: Defender unavailable ({detail})");
+fn eicar_file_with_antivirus() {
+    if !av_tests_enabled() {
         return;
     }
+    let scanner = Scanner::new(ScanOptions::default());
+    let Some(engine) = scanner.antivirus_engine() else {
+        println!("SKIP antivirus EICAR file check: no antivirus engine usable");
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let Some(p) = write_eicar(dir.path()) else {
         return;
@@ -150,15 +171,12 @@ fn eicar_with_defender_if_available() {
         return;
     }
     assert_eq!(r.verdict, Verdict::Malicious, "{r:?}");
-    match &r.defender {
+    match &r.antivirus {
         LayerStatus::Scanned => assert!(
-            r.findings.iter().any(|f| f.layer == Layer::Defender),
-            "Defender ran but reported no threat: {r:?}"
+            r.findings.iter().any(|f| f.layer == Layer::Antivirus),
+            "{engine} ran but reported no threat: {r:?}"
         ),
-        LayerStatus::NotScanned { reason, detail } => {
-            println!("Defender did not scan the EICAR file ({reason:?}: {detail}); YARA still did")
-        }
-        LayerStatus::Partial { .. } => unreachable!(),
+        other => println!("{engine} did not scan the EICAR file ({other:?}); YARA still did"),
     }
 }
 
@@ -167,7 +185,7 @@ fn disguised_pe_named_mp4() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("clip.mp4");
     fs::write(&p, pe_bytes()).unwrap();
-    let r = no_defender().scan_file(&p, true);
+    let r = no_av().scan_file(&p, true);
     assert_eq!(r.verdict, Verdict::Suspicious);
     assert_eq!(ids(&r), ["heuristic.disguised_executable"]);
     assert_eq!(r.detected_type, Some(FileKind::Pe));
@@ -181,7 +199,7 @@ fn double_extension_and_rtl_names() {
     let rtl = dir.path().join("holiday\u{202e}4pm.exe");
     fs::write(&double, pe_bytes()).unwrap();
     fs::write(&rtl, pe_bytes()).unwrap();
-    let s = no_defender();
+    let s = no_av();
     let r = s.scan_file(&double, false);
     assert_eq!(
         (r.verdict, ids(&r)),
@@ -205,7 +223,7 @@ fn media_torrent_with_exe_and_zip() {
         archive::tests::make_zip(&[("setup.exe", &pe_bytes()), ("cover.txt", b"hi")]),
     )
     .unwrap();
-    let report = no_defender().scan(&ScanRequest {
+    let report = no_av().scan(&ScanRequest {
         torrent_name: "Some.Movie.2020.1080p.BluRay.x264".into(),
         files: vec![mkv, exe, zip],
     });
@@ -229,7 +247,7 @@ fn zip_bomb_entry_via_scanner() {
         archive::tests::make_zip(&[("zeros.img", &vec![0u8; 4 << 20])]),
     )
     .unwrap();
-    let r = no_defender().scan_file(&p, false);
+    let r = no_av().scan_file(&p, false);
     assert_eq!(r.verdict, Verdict::Suspicious);
     assert_eq!(ids(&r), ["archive.ratio_limit"]);
 }
@@ -249,7 +267,7 @@ fn unknown_blob_and_clean_files_are_not_flagged() {
         ("photo.jpg", jpeg),
         ("empty.dat", Vec::new()),
     ];
-    let s = no_defender();
+    let s = no_av();
     for (name, data) in files {
         let p = dir.path().join(name);
         fs::write(&p, data).unwrap();
@@ -264,7 +282,7 @@ fn missing_file_is_not_scanned_and_outranks_no_findings() {
     let dir = tempfile::tempdir().unwrap();
     let ok = dir.path().join("ok.txt");
     fs::write(&ok, b"fine").unwrap();
-    let report = no_defender().scan(&ScanRequest {
+    let report = no_av().scan(&ScanRequest {
         torrent_name: "x".into(),
         files: vec![ok, dir.path().join("gone.txt")],
     });
@@ -289,7 +307,7 @@ fn large_file_scans_head_and_tail() {
     let line = format!("\n{}\n", yara::encoded_ps_sample());
     std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
     drop(f);
-    let r = no_defender().scan_file(&p, false);
+    let r = no_av().scan_file(&p, false);
     assert_eq!(ids(&r), ["yara.PowerShell_Encoded_Command"]);
     assert!(
         matches!(r.yara, LayerStatus::Partial { .. }),
@@ -299,17 +317,90 @@ fn large_file_scans_head_and_tail() {
 }
 
 #[test]
-fn defender_turned_off_is_visible_per_layer() {
+fn antivirus_turned_off_is_visible_per_layer() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("a.txt");
     fs::write(&p, b"text").unwrap();
-    let r = no_defender().scan_file(&p, false);
+    let r = no_av().scan_file(&p, false);
     assert_eq!(r.verdict, Verdict::NoFindings);
     assert!(matches!(
-        r.defender,
+        r.antivirus,
         LayerStatus::NotScanned {
-            reason: NotScannedReason::DefenderUnavailable,
+            reason: NotScannedReason::AntivirusUnavailable,
             ..
         }
     ));
+}
+
+/// Scanner with the AMSI engine, or `None` (with a printed reason) when this machine has none.
+#[cfg(windows)]
+fn amsi_scanner() -> Option<Scanner> {
+    let s = Scanner::new(ScanOptions::default());
+    match &s.antivirus {
+        AvEngine::Amsi(p) => {
+            println!("AMSI providers: {p:?}");
+            Some(s)
+        }
+        _ => {
+            println!(
+                "SKIP AMSI check: no usable AMSI provider ({:?})",
+                s.antivirus_engine()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn amsi_benign_file_is_not_detected() {
+    let Some(s) = amsi_scanner() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("notes.txt");
+    fs::write(&p, b"Plain release notes for a test torrent.\r\n").unwrap();
+    let report = s.scan(&ScanRequest {
+        torrent_name: "notes".into(),
+        files: vec![p],
+    });
+    let r = &report.files[0];
+    assert_eq!(r.antivirus, LayerStatus::Scanned, "{r:?}");
+    assert_eq!(r.verdict, Verdict::NoFindings);
+    assert!(report.engines.antivirus.unwrap().starts_with("AMSI: "));
+}
+
+/// A benign file bigger than one AMSI chunk goes through several chunks of one session.
+#[cfg(windows)]
+#[test]
+fn amsi_chunks_large_benign_file() {
+    let Some(s) = amsi_scanner() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big.txt");
+    let line = b"benign line of release notes for chunking tests\r\n";
+    let data: Vec<u8> = line
+        .iter()
+        .copied()
+        .cycle()
+        .take(amsi::CHUNK + (3 << 20))
+        .collect();
+    fs::write(&p, &data).unwrap();
+    let r = s.scan_file(&p, false);
+    assert_eq!(r.antivirus, LayerStatus::Scanned, "{r:?}");
+    assert_eq!(r.verdict, Verdict::NoFindings);
+}
+
+/// EICAR through the AMSI layer, in memory only (never written to disk).
+#[cfg(windows)]
+#[test]
+fn amsi_detects_eicar_in_memory() {
+    let Some(s) = amsi_scanner() else { return };
+    if !av_tests_enabled() {
+        return;
+    }
+    let ctx = amsi::Amsi::new().unwrap();
+    let f = s
+        .amsi_scan(&ctx, Path::new("LocalTorrent-memory-eicar"), &[eicar()])
+        .unwrap()
+        .expect("AMSI provider did not report EICAR");
+    assert_eq!((f.layer, f.severity), (Layer::Antivirus, Severity::High));
+    println!("AMSI EICAR finding: {}", f.description);
 }

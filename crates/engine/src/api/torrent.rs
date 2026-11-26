@@ -1,8 +1,10 @@
 //! Engine facade inputs and query results (contracts.md §3, §5).
 
 use std::{
+    fmt,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,6 +28,22 @@ pub struct EngineConfig {
     /// Extra peers for every torrent restored from the database (peers are not persisted).
     /// Empty by default; for tests and diagnostics.
     pub initial_peers: Vec<SocketAddr>,
+    /// Maps `Settings::network.bind_interface` to the address to bind. `None` = look the
+    /// adapter up with `list_network_interfaces`. Tests inject one to bind by IP and to
+    /// simulate an interface going down.
+    pub bind_resolver: Option<BindResolver>,
+}
+
+/// Resolves an interface id to a local address; `None` = the interface or its address is gone.
+#[derive(Clone)]
+pub struct BindResolver(pub Arc<ResolveFn>);
+
+pub type ResolveFn = dyn Fn(&str) -> Option<IpAddr> + Send + Sync;
+
+impl fmt::Debug for BindResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BindResolver(..)")
+    }
 }
 
 impl EngineConfig {
@@ -37,6 +55,7 @@ impl EngineConfig {
             listen_ip: Ipv6Addr::UNSPECIFIED.into(),
             local_discovery: true,
             initial_peers: Vec::new(),
+            bind_resolver: None,
         }
     }
 }
@@ -89,6 +108,36 @@ pub struct TorrentDetails {
     pub hash_failed_pieces: u64,
     /// Raw engine message for an `Error` state; diagnostics view only.
     pub error_detail: Option<String>,
+    /// Per-torrent seeding goals (`None` = global setting).
+    pub options: TorrentOptions,
+    /// 0-based position in the queue (§4 Queued).
+    pub queue_position: u32,
+    /// Lifetime counters (SQLite plus the current live session).
+    pub uploaded_total: u64,
+    pub downloaded_total: u64,
+    /// uploaded_total / downloaded_total (torrent size when nothing was downloaded).
+    pub ratio: f64,
+    pub seeding_secs: u64,
+}
+
+/// Per-torrent options (`set_torrent_options`, §3). `None` = use the global setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TorrentOptions {
+    pub seed_ratio: Option<f64>,
+    pub seed_minutes: Option<u32>,
+}
+
+/// A network adapter for `Settings::network.bind_interface` (`list_network_interfaces`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetInterface {
+    /// Value to store in `bind_interface` (the adapter's friendly name on Windows).
+    pub id: String,
+    pub name: String,
+    pub addresses: Vec<String>,
+    /// Has at least one address (the adapter list has no link-state flag).
+    pub up: bool,
 }
 
 /// A connected (live) peer.

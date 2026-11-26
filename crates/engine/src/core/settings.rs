@@ -32,6 +32,11 @@ pub(super) fn apply_patch(
             return Err(invalid("downloadDir", "path is not valid Unicode"));
         }
     }
+    if let Some(r) = patch.seeding.as_ref().and_then(|s| s.ratio)
+        && !(r.is_finite() && r >= 0.0)
+    {
+        return Err(invalid("seeding.ratio", "must be a number of at least 0"));
+    }
     let mut s = current.clone();
     let mut restart = Vec::new();
     if let Some(v) = patch.download_dir {
@@ -43,9 +48,15 @@ pub(super) fn apply_patch(
     if let Some(v) = patch.theme {
         s.theme = v;
     }
-    // shortcut: limits are stored but not applied to the session; applying them is E7.
+    // Limits, seeding goals and queue slots apply immediately (the engine re-reads them).
     if let Some(v) = patch.limits {
         s.limits = v;
+    }
+    if let Some(v) = patch.seeding {
+        s.seeding = v;
+    }
+    if let Some(v) = patch.queue {
+        s.queue = v;
     }
     // Read only when the session is created (§13).
     if let Some(v) = patch.listen_port.filter(|v| *v != s.listen_port) {
@@ -59,6 +70,10 @@ pub(super) fn apply_patch(
     if let Some(v) = patch.upnp.filter(|v| *v != s.upnp) {
         s.upnp = v;
         restart.push("upnp");
+    }
+    if let Some(v) = patch.network.filter(|v| *v != s.network) {
+        s.network = v;
+        restart.push("network");
     }
     Ok((s, restart))
 }
@@ -116,6 +131,41 @@ mod tests {
         };
         let (_, restart) = apply_patch(&b, changed).unwrap();
         assert_eq!(restart, ["listenPort", "dht", "upnp"]);
+    }
+
+    #[test]
+    fn e7_groups() {
+        use crate::api::{Network, Queue, Seeding};
+        let bad = SettingsPatch {
+            seeding: Some(Seeding {
+                ratio: Some(-1.0),
+                minutes: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_patch(&base(), bad).unwrap_err().code(),
+            "input.invalid"
+        );
+        let p = SettingsPatch {
+            seeding: Some(Seeding {
+                ratio: Some(2.0),
+                minutes: Some(30),
+            }),
+            queue: Some(Queue {
+                max_active_downloads: 1,
+                max_active_seeds: 0,
+            }),
+            network: Some(Network {
+                bind_interface: Some("VPN".into()),
+                kill_switch: true,
+            }),
+            ..Default::default()
+        };
+        let (s, restart) = apply_patch(&base(), p).unwrap();
+        assert_eq!(restart, ["network"]);
+        assert_eq!(s.queue.max_active_downloads, 1);
+        assert_eq!(s.seeding.minutes, Some(30));
     }
 
     #[test]

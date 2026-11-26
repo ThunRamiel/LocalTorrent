@@ -9,32 +9,37 @@
 //! across an `.await`. Have-bitfields live in `<data_dir>\fastresume` (vendored `FileBitVFactory`).
 
 mod input;
+mod net;
 mod paths;
+mod queue;
 mod settings;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
+    net::IpAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, FileBitVFactory, ListenerMode,
     ListenerOptions, ManagedTorrent, ManagedTorrentState, Session, SessionOptions, TorrentStats,
-    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
+    TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig, limits::LimitsConfig,
 };
 use tokio::{sync::broadcast, task::JoinHandle};
 
 use crate::{
     api::{
         AddOptions, AddSource, CoreError, EngineConfig, EngineError, EngineEvent, EventKind,
-        FileEntry, NetworkError, PeerInfo, SessionRates, Settings, SettingsPatch, SettingsUpdate,
-        StatsEntry, StorageError, TorrentDetails, TorrentId, TorrentState, TorrentSummary,
+        FileEntry, FileIndex, Limits, NetInterface, NetworkError, PeerInfo, SessionRates, Settings,
+        SettingsPatch, SettingsUpdate, StatsEntry, StorageError, TorrentDetails, TorrentId,
+        TorrentOptions, TorrentState, TorrentSummary,
     },
     storage::{DesiredState, Store, StoredTorrent},
 };
@@ -53,6 +58,9 @@ const TRANSFER_FLUSH_EVERY: u64 = 30;
 /// long. Missing it never corrupts anything: the older bitfield only claims fewer pieces, which
 /// are downloaded again.
 const BITFIELD_FLUSH_GRACE: Duration = Duration::from_millis(500);
+/// How often the kill-switch watchdog checks the bound interface (§12).
+const WATCHDOG_EVERY: Duration = Duration::from_secs(2);
+const DOWN: &str = "network.interface_down";
 
 /// Fastresume (§8 item 3) may be on only while the kill test (tests/kill.rs) passes. It was off
 /// until the vendor fix for bitvec `last_one()` overflowing on an all-zero bitfield (VENDOR.md).
@@ -75,6 +83,12 @@ struct Transfer {
     down: u64,
     pending_up: u64,
     pending_down: u64,
+    /// Lifetime totals: the stored counters plus every delta since (§13 ratio).
+    total_up: u64,
+    total_down: u64,
+    /// Lifetime seeding time; `pending_seed_ms` is not yet written to the DB.
+    seeding_ms: u64,
+    pending_seed_ms: u64,
 }
 
 impl Transfer {
@@ -89,8 +103,14 @@ impl Transfer {
             self.live = ptr;
         }
         let s = live.stats_snapshot();
-        self.pending_up += s.uploaded_bytes.saturating_sub(self.up);
-        self.pending_down += s.fetched_bytes.saturating_sub(self.down);
+        let (du, dd) = (
+            s.uploaded_bytes.saturating_sub(self.up),
+            s.fetched_bytes.saturating_sub(self.down),
+        );
+        self.pending_up += du;
+        self.pending_down += dd;
+        self.total_up = self.total_up.saturating_add(du);
+        self.total_down = self.total_down.saturating_add(dd);
         self.up = self.up.max(s.uploaded_bytes);
         self.down = self.down.max(s.fetched_bytes);
     }
@@ -123,8 +143,13 @@ struct Entry {
     /// Desired state. Also reconciles a librqbit quirk: resume during a paused initial
     /// check still ends in `Paused`.
     paused: bool,
-    /// Restored with `desired_state='completed'`: kept paused and shown as `Completed`.
+    /// Seeding goal reached, or restored with `desired_state='completed'`: kept paused and
+    /// shown as `Completed`.
     completed: bool,
+    /// Wants to run but has no queue slot: librqbit paused, shown as `Queued` (§4).
+    queued: bool,
+    queue_pos: u32,
+    options: TorrentOptions,
     /// Core-detected failure (code, detail) while `rq` is `None`.
     failure: Option<(&'static str, String)>,
     added_at: i64,
@@ -148,6 +173,9 @@ impl Entry {
             rq: None,
             task: None,
             completed: false,
+            queued: false,
+            queue_pos: 0,
+            options: TorrentOptions::default(),
             failure: None,
             added_at,
             completed_at: None,
@@ -179,6 +207,10 @@ impl Entry {
             completed_at: self.completed_at,
             uploaded: 0,
             downloaded: 0,
+            queue_pos: Some(self.queue_pos),
+            seed_ratio: self.options.seed_ratio,
+            seed_minutes: self.options.seed_minutes,
+            seeding_secs: 0,
         }
     }
 }
@@ -192,6 +224,17 @@ struct Observed {
 #[derive(Default)]
 struct State {
     torrents: HashMap<TorrentId, Entry>,
+}
+
+impl State {
+    /// End of the queue.
+    fn next_queue_pos(&self) -> u32 {
+        self.torrents
+            .values()
+            .map(|e| e.queue_pos + 1)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 pub struct Engine {
@@ -208,8 +251,13 @@ pub struct Engine {
     seq: AtomicU64,
     closed: AtomicBool,
     sampler: Mutex<Option<JoinHandle<()>>>,
-    /// Startup problem to report once someone subscribes (start runs before any subscriber).
-    startup_notice: Mutex<Option<&'static str>>,
+    watchdog: Mutex<Option<JoinHandle<()>>>,
+    /// Startup notices (level, code), sent once someone subscribes (start runs before any).
+    startup_notices: Mutex<Vec<(&'static str, &'static str)>>,
+    /// `Settings::network.bind_interface` as read at start (binding applies on next start).
+    bind_interface: Option<String>,
+    /// The address the current session is bound to.
+    bound_ip: Mutex<Option<IpAddr>>,
 }
 
 /// Maps a librqbit error to our catalog by finding the OS error in the chain (§7).
@@ -244,6 +292,11 @@ fn rq_id(e: &Entry) -> Option<usize> {
 impl Engine {
     /// Opens the DB, starts one librqbit session on the current Tokio runtime and restores the
     /// stored torrents before returning, so the first `list()` already shows them.
+    ///
+    /// With `network.bind_interface` set and its address missing (or the bind failing) the engine
+    /// starts *offline*: no librqbit session exists, so no torrent traffic is possible (fail
+    /// closed, §12). Torrents show `Error(network.interface_down)` (paused ones `Paused`), and the
+    /// watchdog creates the session once the address appears.
     pub async fn start(cfg: EngineConfig) -> Result<Arc<Engine>, EngineError> {
         let store = Store::open(&cfg.data_dir.join("localtorrent.db"))?;
         let s = store
@@ -255,64 +308,40 @@ impl Engine {
         if let Err(e) = std::fs::create_dir_all(&s.download_dir) {
             tracing::warn!(dir = %s.download_dir.display(), "cannot create download folder: {e}");
         }
-        let dht = s.dht.then(|| librqbit::DhtSessionConfig {
-            persistence: Some(DhtPersistenceConfig {
-                config_filename: Some(cfg.data_dir.join("dht").join("dht.json")),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let bitv =
-            FileBitVFactory::new(cfg.data_dir.join("fastresume")).map_err(|e| map_err(&e))?;
-        let session = Session::new_with_opts(
-            s.download_dir.clone(),
-            SessionOptions {
-                dht,
-                // §8: bitfields in our data dir when fastresume is on; SQLite holds the rest.
-                fastresume: FASTRESUME,
-                persistence: None,
-                bitv_factory: Some(Arc::new(bitv)),
-                listen: Some(ListenerOptions {
-                    // Upstream default; uTP is not yet stable upstream.
-                    mode: ListenerMode::TcpOnly,
-                    listen_addr: (cfg.listen_ip, s.listen_port).into(),
-                    enable_upnp_port_forwarding: s.upnp,
-                    ..Default::default()
-                }),
-                disable_local_service_discovery: !cfg.local_discovery,
-                ..Default::default()
+        remove_bitfield_temps(&cfg.data_dir.join("fastresume"));
+        let mut notices = Vec::new();
+        let bind_interface = s.network.bind_interface.clone();
+        let (session, bound_ip) = match &bind_interface {
+            None => (Some(new_session(&cfg, &s, None).await?), None),
+            Some(name) => match resolve_bind(&cfg, name) {
+                None => {
+                    tracing::warn!(interface = %name, "bind interface has no address; offline");
+                    notices.push(("error", DOWN));
+                    (None, None)
+                }
+                Some(ip) => match new_session(&cfg, &s, Some(ip)).await {
+                    Ok(session) => (Some(session), Some(ip)),
+                    Err(e) => {
+                        tracing::warn!(interface = %name, %ip, "binding failed; offline: {e}");
+                        notices.push(("error", e.code()));
+                        (None, None)
+                    }
+                },
             },
-        )
-        .await
-        .map_err(|e| {
-            let bind = e
-                .chain()
-                .filter_map(|c| c.downcast_ref::<io::Error>())
-                .any(|io| {
-                    matches!(
-                        io.kind(),
-                        io::ErrorKind::AddrInUse
-                            | io::ErrorKind::AddrNotAvailable
-                            | io::ErrorKind::PermissionDenied
-                    )
-                });
-            match bind {
-                true => NetworkError::BindFailed(format!("{e:#}")).into(),
-                false => map_err(&e),
-            }
-        })?;
+        };
         // A broken row makes the whole list fail (Store reports instead of skipping). Starting
         // with no torrents keeps the app usable; the rows stay untouched in the DB.
-        let (stored, notice) = match store.torrents() {
-            Ok(t) => (t, None),
+        let stored = match store.torrents() {
+            Ok(t) => t,
             Err(e) => {
                 tracing::error!("cannot load stored torrents, starting with none: {e}");
-                (Vec::new(), Some(e.code()))
+                notices.push(("error", e.code()));
+                Vec::new()
             }
         };
         let engine = Arc::new_cyclic(|me| Engine {
             me: me.clone(),
-            session: Mutex::new(Some(session)),
+            session: Mutex::new(session),
             store: Mutex::new(Some(store)),
             cfg,
             settings: Mutex::new(s),
@@ -322,12 +351,26 @@ impl Engine {
             seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             sampler: Mutex::default(),
-            startup_notice: Mutex::new(notice),
+            watchdog: Mutex::default(),
+            startup_notices: Mutex::new(notices),
+            bind_interface,
+            bound_ip: Mutex::new(bound_ip),
         });
-        for t in stored {
+        let mut next_pos = 0;
+        for mut t in stored {
+            // Rows from before E7 have no position: keep their (added_at) order.
+            let pos = *t.queue_pos.get_or_insert(next_pos);
+            next_pos = next_pos.max(pos + 1);
             engine.restore(t).await;
         }
+        {
+            let _cmd = engine.cmd.lock().await;
+            engine.enforce().await;
+        }
         *lock(&engine.sampler) = Some(tokio::spawn(sampler(Arc::downgrade(&engine))));
+        if engine.bind_interface.is_some() {
+            *lock(&engine.watchdog) = Some(tokio::spawn(watchdog(Arc::downgrade(&engine))));
+        }
         Ok(engine)
     }
 
@@ -346,6 +389,14 @@ impl Engine {
         e.completed = t.desired_state == DesiredState::Completed;
         e.completed_at = t.completed_at;
         e.magnet = t.magnet.clone();
+        e.queue_pos = t.queue_pos.unwrap_or(0);
+        e.options = TorrentOptions {
+            seed_ratio: t.seed_ratio,
+            seed_minutes: t.seed_minutes,
+        };
+        e.transfer.total_up = t.uploaded;
+        e.transfer.total_down = t.downloaded;
+        e.transfer.seeding_ms = t.seeding_secs.saturating_mul(1000);
         let id = t.id.clone();
         let mut install = false;
         match t.metainfo {
@@ -390,8 +441,15 @@ impl Engine {
         self.events.subscribe()
     }
 
+    /// The session, or `network.interface_down` while offline (bound interface missing).
     fn session(&self) -> Result<Arc<Session>, EngineError> {
-        lock(&self.session).clone().ok_or_else(shut_down)
+        lock(&self.session).clone().ok_or_else(|| {
+            if self.closed.load(Ordering::SeqCst) {
+                shut_down()
+            } else {
+                NetworkError::InterfaceDown.into()
+            }
+        })
     }
 
     fn with_store<R>(
@@ -418,19 +476,25 @@ impl Engine {
         }
     }
 
-    /// Writes pending ratio deltas of one torrent; kept for the next try on failure.
+    /// Writes pending ratio deltas and seeding time of one torrent; kept for the next try on
+    /// failure.
     fn flush_transfer(&self, g: &mut State, id: &TorrentId) {
         let Some(e) = g.torrents.get_mut(id) else {
             return;
         };
         let (up, down) = (e.transfer.pending_up, e.transfer.pending_down);
-        if up == 0 && down == 0 {
+        let secs = e.transfer.pending_seed_ms / 1000;
+        if up == 0 && down == 0 && secs == 0 {
             return;
         }
-        let r = self.with_store(|s| s.add_transfer(id, up, down));
+        let r = self.with_store(|s| {
+            s.add_transfer(id, up, down)?;
+            s.add_seeding_secs(id, secs)
+        });
         if r.is_ok() {
             e.transfer.pending_up = 0;
             e.transfer.pending_down = 0;
+            e.transfer.pending_seed_ms -= secs * 1000;
         }
         self.persist_or_notice(g, "transfer counters", r);
     }
@@ -449,7 +513,7 @@ impl Engine {
         self.persist_or_notice(g, "completion", r);
     }
 
-    /// Stops accepting commands, cancels magnet resolution, writes ratio counters, stops the
+    /// Stops accepting commands, cancels background tasks, writes ratio counters, stops the
     /// session, lets the bitfields flush, closes the DB. Never writes `desired_state`.
     pub async fn shutdown(&self) -> Result<(), EngineError> {
         let _cmd = self.cmd.lock().await;
@@ -462,11 +526,20 @@ impl Engine {
             .filter_map(|e| e.task.take())
             .collect();
         let sampler = lock(&self.sampler).take();
-        for t in tasks.into_iter().chain(sampler) {
+        let watchdog = lock(&self.watchdog).take();
+        for t in tasks.into_iter().chain(sampler).chain(watchdog) {
             t.abort();
             // Cancelled is the expected result; a panic was already reported by the task.
             let _ = t.await;
         }
+        self.stop_session().await;
+        drop(lock(&self.store).take());
+        Ok(())
+    }
+
+    /// Counts and writes ratio deltas, stops the session and drops it so every bitfield is
+    /// flushed. Afterwards no torrent has a librqbit handle. Caller holds `cmd`.
+    async fn stop_session(&self) {
         {
             let mut g = lock(&self.state);
             let ids: Vec<_> = g.torrents.keys().cloned().collect();
@@ -481,28 +554,31 @@ impl Engine {
                 self.note_completion(&mut g, &id);
             }
         }
+        *lock(&self.bound_ip) = None;
         let Some(session) = lock(&self.session).take() else {
-            return Ok(());
+            return;
         };
         // Pauses every torrent (each keeps its bitfield in memory) and cancels session tasks.
         session.stop().await;
         // librqbit flushes a bitfield only every 16 MiB, on completion and when it is dropped,
         // so drop every handle and the session: that drops the torrents and queues the final
         // bitfield snapshot to each flusher.
+        let mut flushing = false;
         for e in lock(&self.state).torrents.values_mut() {
+            flushing |= e.rq.is_some();
             e.rq = None;
+            e.queued = false;
+            e.transfer.restart();
         }
         let others = Arc::strong_count(&session) - 1;
         if others > 0 {
             // Cancelled tasks release theirs shortly; their bitfields then flush a bit later.
-            tracing::debug!(others, "session still referenced at shutdown");
+            tracing::debug!(others, "session still referenced when stopping it");
         }
         drop(session);
-        if FASTRESUME {
+        if FASTRESUME && flushing {
             tokio::time::sleep(BITFIELD_FLUSH_GRACE).await;
         }
-        drop(lock(&self.store).take());
-        Ok(())
     }
 
     fn check_open(&self) -> Result<(), EngineError> {
@@ -536,6 +612,10 @@ impl Engine {
         }
         self.with_store(|st| st.save_settings(&s))?;
         *lock(&self.settings) = s.clone();
+        if let Ok(session) = self.session() {
+            apply_limits(&session, &s.limits);
+        }
+        self.enforce().await;
         Ok(SettingsUpdate {
             settings: s,
             restart_required,
@@ -544,6 +624,14 @@ impl Engine {
 
     pub async fn add(&self, src: AddSource, opts: AddOptions) -> Result<TorrentId, EngineError> {
         let _cmd = self.cmd.lock().await;
+        let r = self.add_locked(src, opts).await;
+        if r.is_ok() {
+            self.enforce().await;
+        }
+        r
+    }
+
+    async fn add_locked(&self, src: AddSource, opts: AddOptions) -> Result<TorrentId, EngineError> {
         self.check_open()?;
         let save_path = self.save_path(&opts)?;
         match src {
@@ -556,6 +644,8 @@ impl Engine {
                 let name = m.name.clone().unwrap_or_else(|| m.id.to_string());
                 let mut e = Entry::new(name, save_path, opts, now());
                 e.magnet = Some(m.uri());
+                e.queue_pos = g.next_queue_pos();
+                self.drop_bitfield(&m.id)?;
                 self.with_store(|st| st.upsert_torrent(&e.stored(&m.id)))?;
                 if !e.paused {
                     let task = self.spawn_resolve(m.id.clone(), &e);
@@ -572,6 +662,8 @@ impl Engine {
                 let layout = prepare(&t, &save_path, &opts)?;
                 let mut e = Entry::new(t.display_name(), save_path, opts, now());
                 e.meta = Some(Arc::new(Meta { bytes, layout }));
+                e.queue_pos = lock(&self.state).next_queue_pos();
+                self.drop_bitfield(&t.id)?;
                 // Row first (owns_files=false): a crash between the two steps never leaves
                 // files the DB does not know about marked as ours.
                 self.with_store(|st| st.upsert_torrent(&e.stored(&t.id)))?;
@@ -602,6 +694,20 @@ impl Engine {
                 self.insert_and_announce(&mut g, t.id.clone(), e);
                 Ok(t.id)
             }
+        }
+    }
+
+    /// A new add (not a restore) never trusts a stored bitfield: one left by an earlier remove would
+    /// let `use_existing_files` skip the full check (§3, QA E6 F1).
+    fn drop_bitfield(&self, id: &TorrentId) -> Result<(), EngineError> {
+        let p = self
+            .cfg
+            .data_dir
+            .join("fastresume")
+            .join(format!("{id}.bitv"));
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(StorageError::from(&e).into()),
+            _ => Ok(()),
         }
     }
 
@@ -705,8 +811,19 @@ impl Engine {
 
     /// Background part of a magnet add (§3): list_only, validate paths, add with the bytes.
     async fn resolve(&self, id: TorrentId, magnet: String, peers: Vec<std::net::SocketAddr>) {
-        let Ok(session) = self.session() else {
-            return;
+        let session = match self.session() {
+            Ok(s) => s,
+            Err(err) => {
+                // Offline (bound interface missing): show it; bring-up resolves again.
+                let _cmd = self.cmd.lock().await;
+                let mut g = lock(&self.state);
+                if let Some(e) = g.torrents.get_mut(&id) {
+                    e.task = None;
+                    e.failure = Some((err.code(), err.to_string()));
+                }
+                self.refresh(&mut g, &id);
+                return;
+            }
         };
         let res = tokio::time::timeout(
             self.cfg.metadata_timeout,
@@ -782,6 +899,15 @@ impl Engine {
             let mut g = lock(&self.state);
             let e = g.torrents.get_mut(id)?;
             let meta = e.meta.clone()?;
+            // A vanished folder (drive unplugged or its letter reassigned) is not recreated:
+            // librqbit would create it and download onto whatever volume has that path now.
+            // Resume retries (QA E6 F4).
+            if !e.save_path.is_dir() {
+                let err = EngineError::from(StorageError::PathMissing(e.save_path.clone()));
+                e.failure = Some((err.code(), err.to_string()));
+                self.refresh(&mut g, id);
+                return Some(err);
+            }
             e.installing = true;
             e.failure = None;
             let overwrite = install_overwrite(e.owns_files, &e.opts);
@@ -845,6 +971,7 @@ impl Engine {
                 self.with_store(|s| s.set_desired_state(id, DesiredState::Paused))?;
                 e.paused = true;
             }
+            e.queued = false;
             (e.task.take(), e.rq.as_ref().map(|(_, h)| h.clone()))
         };
         if let Some(t) = task {
@@ -867,12 +994,16 @@ impl Engine {
                 self.session()?.pause(&h).await.map_err(|e| map_err(&e))?;
             }
         }
-        let mut g = lock(&self.state);
-        if let Some(e) = g.torrents.get_mut(id) {
-            e.transfer.restart();
+        {
+            let mut g = lock(&self.state);
+            if let Some(e) = g.torrents.get_mut(id) {
+                e.transfer.restart();
+            }
+            self.flush_transfer(&mut g, id);
+            self.refresh(&mut g, id);
         }
-        self.flush_transfer(&mut g, id);
-        self.refresh(&mut g, id);
+        // A freed slot may start a queued torrent.
+        self.enforce().await;
         Ok(())
     }
 
@@ -907,7 +1038,8 @@ impl Engine {
                         e.transfer.restart();
                         Next::Readd(e.rq.take().expect("matched Some"))
                     }
-                    "paused" | "initializing" => Next::Unpause(h.clone()),
+                    // A paused torrent runs or queues as `enforce` decides (queue slots).
+                    "initializing" => Next::Unpause(h.clone()),
                     _ => Next::Nothing,
                 },
                 None if e.task.is_some() => Next::Nothing,
@@ -946,6 +1078,7 @@ impl Engine {
             Next::Install => self.install(id).await.map_or(Ok(()), Err),
         };
         self.refresh(&mut lock(&self.state), id);
+        self.enforce().await;
         res
     }
 
@@ -994,10 +1127,137 @@ impl Engine {
             (true, Some(meta)) => meta.layout.delete_files(),
             _ => vec![],
         };
+        self.enforce().await;
         match failed.is_empty() {
             true => Ok(()),
             false => Err(StorageError::PartialDelete(failed).into()),
         }
+    }
+
+    /// Chooses the files to download (§3). An empty list is rejected: pausing is the way to stop
+    /// a torrent, and librqbit would otherwise treat it as finished. Indices must be in range;
+    /// the metadata must be known. Persisted, so restored torrents keep it.
+    pub async fn set_file_selection(
+        &self,
+        id: &TorrentId,
+        files: Vec<FileIndex>,
+    ) -> Result<(), EngineError> {
+        let _cmd = self.cmd.lock().await;
+        self.check_open()?;
+        if files.is_empty() {
+            return Err(invalid(
+                "files",
+                "select at least one file; pause the torrent to stop it",
+            ));
+        }
+        let mut files = files;
+        files.sort_unstable();
+        files.dedup();
+        let handle = {
+            let g = lock(&self.state);
+            let e = g
+                .torrents
+                .get(id)
+                .ok_or_else(|| EngineError::NotFound(id.clone()))?;
+            let meta = e
+                .meta
+                .as_ref()
+                .ok_or_else(|| invalid("files", "the torrent's file list is not known yet"))?;
+            let count = meta.layout.files.len();
+            if let Some(bad) = files.iter().find(|&&i| i as usize >= count) {
+                return Err(invalid(
+                    "files",
+                    format!("file index {bad} is out of range"),
+                ));
+            }
+            e.rq.as_ref().map(|(_, h)| h.clone())
+        };
+        if let Some(h) = handle {
+            if h.with_state(|s| s.name()) == "initializing" {
+                return Err(invalid(
+                    "files",
+                    "the torrent is being checked; try again when the check is done",
+                ));
+            }
+            let set: HashSet<usize> = files.iter().map(|&i| i as usize).collect();
+            self.session()?
+                .update_only_files(&h, &set)
+                .await
+                .map_err(|e| map_err(&e))?;
+        }
+        self.with_store(|s| s.set_only_files(id, Some(&files)))?;
+        if let Some(e) = lock(&self.state).torrents.get_mut(id) {
+            e.opts.files = Some(files);
+        }
+        // Finished/unfinished may have changed, and with it the queue class.
+        self.enforce().await;
+        Ok(())
+    }
+
+    /// Per-torrent seeding goals (§3); `None` fields fall back to the global setting.
+    pub async fn set_torrent_options(
+        &self,
+        id: &TorrentId,
+        o: TorrentOptions,
+    ) -> Result<(), EngineError> {
+        let _cmd = self.cmd.lock().await;
+        self.check_open()?;
+        if let Some(r) = o.seed_ratio
+            && !(r.is_finite() && r >= 0.0)
+        {
+            return Err(invalid("seedRatio", "must be a number of at least 0"));
+        }
+        if !lock(&self.state).torrents.contains_key(id) {
+            return Err(EngineError::NotFound(id.clone()));
+        }
+        self.with_store(|s| s.set_seed_options(id, o.seed_ratio, o.seed_minutes))?;
+        if let Some(e) = lock(&self.state).torrents.get_mut(id) {
+            e.options = o;
+        }
+        self.enforce().await;
+        Ok(())
+    }
+
+    /// Moves a torrent to 0-based `pos` in the queue (clamped to the end); the others keep their
+    /// order (§4 Queued, FIFO by position).
+    pub async fn move_in_queue(&self, id: &TorrentId, pos: u32) -> Result<(), EngineError> {
+        let _cmd = self.cmd.lock().await;
+        self.check_open()?;
+        let changed = {
+            let mut g = lock(&self.state);
+            if !g.torrents.contains_key(id) {
+                return Err(EngineError::NotFound(id.clone()));
+            }
+            let mut order: Vec<(u32, i64, TorrentId)> = g
+                .torrents
+                .iter()
+                .filter(|(t, _)| *t != id)
+                .map(|(t, e)| (e.queue_pos, e.added_at, t.clone()))
+                .collect();
+            order.sort();
+            let mut ids: Vec<TorrentId> = order.into_iter().map(|(_, _, t)| t).collect();
+            ids.insert((pos as usize).min(ids.len()), id.clone());
+            let mut changed = Vec::new();
+            for (i, t) in ids.into_iter().enumerate() {
+                let i = u32::try_from(i).unwrap_or(u32::MAX);
+                let e = g.torrents.get_mut(&t).expect("listed above");
+                if e.queue_pos != i {
+                    e.queue_pos = i;
+                    changed.push((t, i));
+                }
+            }
+            changed
+        };
+        for (t, i) in &changed {
+            self.with_store(|s| s.set_queue_pos(t, Some(*i)))?;
+        }
+        self.enforce().await;
+        Ok(())
+    }
+
+    /// Adapters for `Settings::network.bind_interface` (§5 `list_network_interfaces`).
+    pub fn list_network_interfaces(&self) -> Result<Vec<NetInterface>, EngineError> {
+        net::list()
     }
 
     pub fn list(&self) -> Vec<TorrentSummary> {
@@ -1049,12 +1309,20 @@ impl Engine {
                 })
                 .collect()
         });
+        let summary = summary(id, e, &obs);
+        let t = &e.transfer;
         Ok(TorrentDetails {
-            summary: summary(id, e, &obs),
+            ratio: queue::ratio(t.total_up, t.total_down, summary.total_bytes),
+            summary,
             files,
             uploaded_bytes: st.map_or(0, |s| s.uploaded_bytes),
             hash_failed_pieces: live.map_or(0, |l| l.snapshot.hash_failed_pieces),
             error_detail: obs.detail.clone(),
+            options: e.options,
+            queue_position: e.queue_pos,
+            uploaded_total: t.total_up,
+            downloaded_total: t.total_down,
+            seeding_secs: t.seeding_ms / 1000,
         })
     }
 
@@ -1083,41 +1351,33 @@ impl Engine {
         Ok(peers)
     }
 
-    /// One sampler tick (§6): state transitions, stats diff, ratio and completion bookkeeping,
-    /// desired-state reconciliation.
-    async fn sample(&self, n: u64) {
+    /// One sampler tick (§6): state transitions, stats diff, ratio, seeding time and completion
+    /// bookkeeping, then `enforce` (goals, queue, reconciliation) unless a command is running.
+    async fn sample(&self, n: u64, elapsed_ms: u64) {
         let full = n.is_multiple_of(FULL_TICK_EVERY);
-        let to_unpause = {
+        {
             let mut g = lock(&self.state);
-            if self.events.receiver_count() > 0
-                && let Some(code) = lock(&self.startup_notice).take()
-            {
-                self.emit(
-                    &mut g,
-                    EventKind::Notice {
-                        level: "error",
-                        code,
-                    },
-                );
+            if self.events.receiver_count() > 0 {
+                let notices = std::mem::take(&mut *lock(&self.startup_notices));
+                for (level, code) in notices {
+                    self.emit(&mut g, EventKind::Notice { level, code });
+                }
             }
             let mut changed = Vec::new();
             let mut rates = SessionRates::default();
             let mut transitions = Vec::new();
-            let mut to_unpause = Vec::new();
             for (id, e) in g.torrents.iter_mut() {
                 if let Some((_, h)) = &e.rq {
                     e.transfer.account(h);
                 }
                 let obs = observe(e);
+                if obs.state == TorrentState::Seeding {
+                    e.transfer.seeding_ms += elapsed_ms;
+                    e.transfer.pending_seed_ms += elapsed_ms;
+                }
                 if obs.state != e.last_state {
                     e.last_state = obs.state.clone();
                     transitions.push((id.clone(), obs.state.clone()));
-                }
-                if obs.state == TorrentState::Paused
-                    && !e.paused
-                    && let Some((_, h)) = &e.rq
-                {
-                    to_unpause.push((id.clone(), h.clone()));
                 }
                 let s = summary(id, e, &obs);
                 rates.down_bps += s.down_bps;
@@ -1158,39 +1418,388 @@ impl Engine {
                     },
                 );
             }
-            to_unpause
-        };
-        // Skip when a command runs; the next tick retries.
-        if !to_unpause.is_empty()
-            && let Ok(_cmd) = self.cmd.try_lock()
+        }
+        // Skip when a command runs (it enforces itself); the next tick retries.
+        if let Ok(_cmd) = self.cmd.try_lock()
             && !self.closed.load(Ordering::SeqCst)
-            && let Ok(session) = self.session()
         {
-            for (id, h) in to_unpause {
-                // A command may have run since the snapshot: only act if still wanted.
-                let still_wanted = lock(&self.state).torrents.get(&id).is_some_and(|e| {
-                    !e.paused && e.rq.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &h))
-                });
-                if !still_wanted {
+            self.enforce().await;
+        }
+    }
+
+    /// Seeding goals, queue slots and desired-state reconciliation (§4, §13). Caller holds `cmd`.
+    ///
+    /// - A seeding torrent that reached its goal becomes `Completed` (desired state persisted)
+    ///   and is paused.
+    /// - Torrents that want to run take slots in queue order (downloads and seeds separately);
+    ///   the rest are paused in librqbit and shown as `Queued`. Checking torrents take no slot.
+    /// - A torrent that wants to run and has a slot is resumed (this also covers librqbit ending
+    ///   a paused initial check in `Paused` after a resume).
+    async fn enforce(&self) {
+        let Ok(session) = self.session() else {
+            return;
+        };
+        let s = self.settings();
+        // (id, handle, run)
+        let mut actions: Vec<(TorrentId, Arc<ManagedTorrent>, bool)> = Vec::new();
+        {
+            let mut g = lock(&self.state);
+            let ids: Vec<_> = g.torrents.keys().cloned().collect();
+            for id in &ids {
+                let e = g.torrents.get_mut(id).expect("listed above");
+                if e.completed || e.paused || e.rq.is_none() {
                     continue;
                 }
-                if let Err(e) = session.unpause(&h).await {
-                    tracing::warn!(id = h.id(), "could not resume torrent: {e:#}");
+                let obs = observe(e);
+                if obs.state != TorrentState::Seeding {
+                    continue;
+                }
+                let total = obs.stats.as_ref().map_or(0, |st| st.total_bytes);
+                let t = &e.transfer;
+                let ratio = queue::ratio(t.total_up, t.total_down, total);
+                if queue::goal_reached(&e.options, &s.seeding, ratio, t.seeding_ms / 1000) {
+                    e.completed = true;
+                    let r = self.with_store(|st| st.set_desired_state(id, DesiredState::Completed));
+                    self.persist_or_notice(&mut g, "seeding goal", r);
+                }
+            }
+            let mut cands: Vec<(u32, i64, TorrentId, bool, bool, Arc<ManagedTorrent>)> = Vec::new();
+            for (id, e) in g.torrents.iter_mut() {
+                let Some((_, h)) = &e.rq else {
+                    continue;
+                };
+                let st = h.stats();
+                let live = matches!(st.state, TorrentStatsState::Live);
+                if e.paused || e.completed {
+                    e.queued = false;
+                    // e.g. a goal reached just now; a user pause already paused it.
+                    if live {
+                        actions.push((id.clone(), h.clone(), false));
+                    }
+                    continue;
+                }
+                if !matches!(
+                    st.state,
+                    TorrentStatsState::Live | TorrentStatsState::Paused
+                ) {
+                    continue; // checking or error: no slot
+                }
+                cands.push((
+                    e.queue_pos,
+                    e.added_at,
+                    id.clone(),
+                    st.finished,
+                    live,
+                    h.clone(),
+                ));
+            }
+            cands.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            let plan = queue::plan(
+                &cands
+                    .iter()
+                    .map(|c| queue::Candidate { finished: c.3 })
+                    .collect::<Vec<_>>(),
+                &s.queue,
+            );
+            for ((_, _, id, _, live, h), run) in cands.into_iter().zip(plan) {
+                if let Some(e) = g.torrents.get_mut(&id) {
+                    e.queued = !run;
+                }
+                if run != live {
+                    actions.push((id, h, run));
                 }
             }
         }
+        for (id, h, run) in actions {
+            // Commands hold `cmd`, so the handle cannot have been replaced meanwhile; check anyway.
+            let current = lock(&self.state)
+                .torrents
+                .get(&id)
+                .is_some_and(|e| e.rq.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &h)));
+            if !current {
+                continue;
+            }
+            let r = if run {
+                session.unpause(&h).await
+            } else {
+                if let Some(e) = lock(&self.state).torrents.get_mut(&id) {
+                    e.transfer.account(&h);
+                }
+                let r = session.pause(&h).await;
+                let mut g = lock(&self.state);
+                if let Some(e) = g.torrents.get_mut(&id) {
+                    e.transfer.restart();
+                }
+                self.flush_transfer(&mut g, &id);
+                r
+            };
+            if let Err(e) = r {
+                tracing::warn!(%id, run, "queue/goal action failed: {e:#}");
+            }
+        }
+        let mut g = lock(&self.state);
+        let ids: Vec<_> = g.torrents.keys().cloned().collect();
+        for id in ids {
+            self.refresh(&mut g, &id);
+        }
+    }
+
+    /// Kill-switch watchdog tick (§12): compares the bound address with the interface's current
+    /// one. Gone or changed: stop the session (no traffic is possible), keep desired states,
+    /// notice `network.interface_down`. Back: new session bound to the new address, torrents
+    /// re-added from memory (fastresume makes it cheap), notice `network.interface_up`.
+    async fn watch_interface(&self) {
+        let Some(name) = self.bind_interface.clone() else {
+            return;
+        };
+        let now_ip = resolve_bind(&self.cfg, &name);
+        let bound = *lock(&self.bound_ip);
+        if now_ip == bound {
+            return;
+        }
+        let _cmd = self.cmd.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if bound.is_some() {
+            tracing::warn!(interface = %name, ?now_ip, "bound address gone or changed; stopping");
+            self.go_offline().await;
+        }
+        if let Some(ip) = now_ip {
+            self.go_online(ip).await;
+        }
+    }
+
+    /// Stops all transfers because the bound interface is gone. Caller holds `cmd`.
+    async fn go_offline(&self) {
+        let tasks: Vec<_> = lock(&self.state)
+            .torrents
+            .values_mut()
+            .filter_map(|e| e.task.take())
+            .collect();
+        let had_task = !tasks.is_empty();
+        for t in tasks {
+            t.abort();
+            let _ = t.await; // cancelled; resolution restarts when the interface is back
+        }
+        // Who had a librqbit torrent or a pending resolution comes back online later.
+        let back: Vec<TorrentId> = lock(&self.state)
+            .torrents
+            .iter()
+            .filter(|(_, e)| {
+                let pending = e.meta.is_none() && e.magnet.is_some() && e.failure.is_none();
+                e.rq.is_some() || (pending && (had_task || !e.paused))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.stop_session().await;
+        let mut g = lock(&self.state);
+        for id in &back {
+            if let Some(e) = g.torrents.get_mut(id) {
+                e.failure = Some((DOWN, "the bound network interface is down".into()));
+            }
+        }
+        let ids: Vec<_> = g.torrents.keys().cloned().collect();
+        for id in ids {
+            self.refresh(&mut g, &id);
+        }
+        self.emit(
+            &mut g,
+            EventKind::Notice {
+                level: "error",
+                code: DOWN,
+            },
+        );
+    }
+
+    /// Creates a session bound to `ip` and re-adds every torrent that was stopped by the
+    /// interface going down (or could not start at launch). Caller holds `cmd`.
+    async fn go_online(&self, ip: IpAddr) {
+        let s = self.settings();
+        let session = match new_session(&self.cfg, &s, Some(ip)).await {
+            Ok(session) => session,
+            Err(e) => {
+                // Stay offline; the next watchdog tick retries.
+                tracing::warn!(%ip, "binding failed: {e}");
+                let mut g = lock(&self.state);
+                self.emit(
+                    &mut g,
+                    EventKind::Notice {
+                        level: "error",
+                        code: e.code(),
+                    },
+                );
+                return;
+            }
+        };
+        *lock(&self.session) = Some(session);
+        *lock(&self.bound_ip) = Some(ip);
+        let mut install = Vec::new();
+        {
+            let mut g = lock(&self.state);
+            for (id, e) in g.torrents.iter_mut() {
+                if !e.failure.as_ref().is_some_and(|(code, _)| *code == DOWN) {
+                    continue;
+                }
+                e.failure = None;
+                // Without auto-resume, transfers come back paused (runtime only: the stored
+                // desired state stays, so the next app start resumes them as before).
+                if !s.network.kill_switch {
+                    e.paused = true;
+                }
+                if e.meta.is_some() {
+                    install.push(id.clone());
+                } else if e.magnet.is_some() && !e.paused {
+                    let task = self.spawn_resolve(id.clone(), e);
+                    e.task = Some(task);
+                }
+            }
+        }
+        for id in install {
+            if let Some(err) = self.install(&id).await {
+                tracing::warn!(%id, "re-adding after the interface came back failed: {err}");
+            }
+        }
+        {
+            let mut g = lock(&self.state);
+            let ids: Vec<_> = g.torrents.keys().cloned().collect();
+            for id in ids {
+                self.refresh(&mut g, &id);
+            }
+            self.emit(
+                &mut g,
+                EventKind::Notice {
+                    level: "info",
+                    code: "network.interface_up",
+                },
+            );
+        }
+        self.enforce().await;
     }
 }
 
 async fn sampler(engine: Weak<Engine>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = Instant::now();
     for n in 1u64.. {
         tick.tick().await;
         let Some(engine) = engine.upgrade() else {
             return;
         };
-        engine.sample(n).await;
+        let elapsed = u64::try_from(last.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last = Instant::now();
+        engine.sample(n, elapsed).await;
+    }
+}
+
+async fn watchdog(engine: Weak<Engine>) {
+    let mut tick = tokio::time::interval(WATCHDOG_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        engine.watch_interface().await;
+    }
+}
+
+/// The address to bind for `Settings::network.bind_interface` (injectable for tests).
+fn resolve_bind(cfg: &EngineConfig, name: &str) -> Option<IpAddr> {
+    match &cfg.bind_resolver {
+        Some(r) => (r.0)(name),
+        None => net::resolve(name),
+    }
+}
+
+/// `Limits` in KiB/s to librqbit bytes/s. `None` or 0 = unlimited.
+fn limits_config(l: &Limits) -> LimitsConfig {
+    let bps = |k: Option<u32>| k.and_then(|k| NonZeroU32::new(k.saturating_mul(1024)));
+    LimitsConfig {
+        upload_bps: bps(l.up_kibps),
+        download_bps: bps(l.down_kibps),
+    }
+}
+
+/// librqbit's limits change at runtime (§13 "immediately").
+fn apply_limits(session: &Session, l: &Limits) {
+    let c = limits_config(l);
+    session.ratelimits.set_upload_bps(c.upload_bps);
+    session.ratelimits.set_download_bps(c.download_bps);
+}
+
+/// One librqbit session for `s`. With `bind_ip` every socket is bound to it, and LAN discovery
+/// and UPnP are off (they cannot be bound; vendor patch 11 rejects them).
+async fn new_session(
+    cfg: &EngineConfig,
+    s: &Settings,
+    bind_ip: Option<IpAddr>,
+) -> Result<Arc<Session>, EngineError> {
+    let dht = s.dht.then(|| librqbit::DhtSessionConfig {
+        persistence: Some(DhtPersistenceConfig {
+            config_filename: Some(cfg.data_dir.join("dht").join("dht.json")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let bitv = FileBitVFactory::new(cfg.data_dir.join("fastresume")).map_err(|e| map_err(&e))?;
+    let bound = bind_ip.is_some();
+    Session::new_with_opts(
+        s.download_dir.clone(),
+        SessionOptions {
+            dht,
+            // §8: bitfields in our data dir when fastresume is on; SQLite holds the rest.
+            fastresume: FASTRESUME,
+            persistence: None,
+            bitv_factory: Some(Arc::new(bitv)),
+            bind_ip,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpAndUtp,
+                // With bind_ip the listener takes that address (vendor patch 11 rejects another).
+                listen_addr: (bind_ip.unwrap_or(cfg.listen_ip), s.listen_port).into(),
+                enable_upnp_port_forwarding: s.upnp && !bound,
+                ..Default::default()
+            }),
+            disable_local_service_discovery: !cfg.local_discovery || bound,
+            ratelimits: limits_config(&s.limits),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| {
+        let bind = bound
+            || e.chain()
+                .filter_map(|c| c.downcast_ref::<io::Error>())
+                .any(|io| {
+                    matches!(
+                        io.kind(),
+                        io::ErrorKind::AddrInUse
+                            | io::ErrorKind::AddrNotAvailable
+                            | io::ErrorKind::PermissionDenied
+                    )
+                });
+        match bind {
+            true => NetworkError::BindFailed(format!("{e:#}")).into(),
+            false => map_err(&e),
+        }
+    })
+}
+
+/// Deletes `<hash>.bitv.<rand>.tmp` files left by a bitfield write interrupted by exit or a
+/// crash. Only at start: no flusher runs yet, and the DB lock keeps other instances out.
+fn remove_bitfield_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return; // no folder yet
+    };
+    for p in entries.flatten().map(|e| e.path()) {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.contains(".bitv.")
+            && name.ends_with(".tmp")
+            && let Err(e) = std::fs::remove_file(&p)
+        {
+            tracing::warn!(path = %p.display(), "cannot remove leftover bitfield temp file: {e}");
+        }
     }
 }
 
@@ -1229,6 +1838,9 @@ fn observe(e: &Entry) -> Observed {
         let state = match (&e.failure, e.paused) {
             // librqbit runs a full check right after the add that is in flight.
             _ if e.installing => TorrentState::Checking { paused: e.paused },
+            // Offline: a paused torrent is simply paused.
+            (Some((DOWN, _)), true) if e.completed => TorrentState::Completed,
+            (Some((DOWN, _)), true) => TorrentState::Paused,
             (Some((code, _)), _) => TorrentState::Error { code },
             (None, true) if e.completed => TorrentState::Completed,
             (None, true) => TorrentState::Paused,
@@ -1244,6 +1856,7 @@ fn observe(e: &Entry) -> Observed {
     let (state, detail) = match st.state {
         TorrentStatsState::Initializing { paused } => (TorrentState::Checking { paused }, None),
         TorrentStatsState::Paused if e.completed => (TorrentState::Completed, None),
+        TorrentStatsState::Paused if e.queued => (TorrentState::Queued, None),
         TorrentStatsState::Paused => (TorrentState::Paused, None),
         TorrentStatsState::Live if st.finished => (TorrentState::Seeding, None),
         TorrentStatsState::Live => (TorrentState::Downloading, None),
@@ -1318,5 +1931,22 @@ mod tests {
         assert!(!install_overwrite(false, &AddOptions::default()));
         assert!(install_overwrite(true, &AddOptions::default()));
         assert!(install_overwrite(false, &adopt));
+    }
+
+    #[test]
+    fn leftover_bitfield_temps_are_removed_and_bitfields_kept() {
+        let d = tempfile::TempDir::new().unwrap();
+        let keep = ["aa.bitv", "notes.tmp"];
+        for n in keep.iter().chain(&["aa.bitv.00ff00ff00ff00ff.tmp"]) {
+            std::fs::write(d.path().join(n), b"x").unwrap();
+        }
+        remove_bitfield_temps(d.path());
+        let mut left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, keep);
+        remove_bitfield_temps(&d.path().join("missing")); // no folder: no panic
     }
 }

@@ -8,8 +8,8 @@
 //!   loss. Dropping the `Store` without an explicit close loses nothing.
 //! - The user's DB is never deleted, truncated or downgraded: a corrupt file or a
 //!   newer schema is reported as `storage.io` and left as is.
-//! - `upsert_torrent` keeps `added_at`, `uploaded` and `downloaded` of an existing
-//!   row; lifetime counters change only through `add_transfer`.
+//! - `upsert_torrent` keeps `added_at`, `uploaded`, `downloaded` and `seeding_secs` of an
+//!   existing row; lifetime counters change only through `add_transfer` and `add_seeding_secs`.
 
 use std::{
     path::{Path, PathBuf},
@@ -81,7 +81,7 @@ impl DesiredState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoredTorrent {
     pub id: TorrentId,
     pub name: String,
@@ -95,6 +95,13 @@ pub struct StoredTorrent {
     pub completed_at: Option<i64>,
     pub uploaded: u64,
     pub downloaded: u64,
+    /// Position in the download/seed queue (E7). `None` = end of the queue.
+    pub queue_pos: Option<u32>,
+    /// Per-torrent seeding goals (E7). `None` = the global setting.
+    pub seed_ratio: Option<f64>,
+    pub seed_minutes: Option<u32>,
+    /// Lifetime seconds spent seeding; changes only through `add_seeding_secs`.
+    pub seeding_secs: u64,
 }
 
 pub struct Store {
@@ -193,6 +200,18 @@ fn row_to_torrent(r: &Row<'_>) -> Result<StoredTorrent, EngineError> {
         completed_at: r.get("completed_at").map_err(map_err)?,
         uploaded: counter("uploaded")?,
         downloaded: counter("downloaded")?,
+        queue_pos: r
+            .get::<_, Option<i64>>("queue_pos")
+            .map_err(map_err)?
+            .map(|v| u32::try_from(v).map_err(|_| bad("queue_pos")))
+            .transpose()?,
+        seed_ratio: r.get("seed_ratio").map_err(map_err)?,
+        seed_minutes: r
+            .get::<_, Option<i64>>("seed_minutes")
+            .map_err(map_err)?
+            .map(|v| u32::try_from(v).map_err(|_| bad("seed_minutes")))
+            .transpose()?,
+        seeding_secs: counter("seeding_secs")?,
         id,
     })
 }
@@ -213,6 +232,10 @@ impl Store {
             .map_err(|e| StorageError::from(&e))?;
 
         let mut conn = Connection::open(path).map_err(map_err)?;
+        // One app instance per DB: the lock taken by the first write below is held until the
+        // connection closes, so a second instance fails with `storage.file_locked`.
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")
+            .map_err(map_err)?;
         let mode: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
             .map_err(map_err)?;
@@ -316,19 +339,21 @@ impl Store {
         Ok(out)
     }
 
-    /// Inserts, or updates an existing row while keeping its `added_at`, `uploaded`
-    /// and `downloaded` (lifetime counters move only via `add_transfer`).
+    /// Inserts, or updates an existing row while keeping its `added_at`, `uploaded`,
+    /// `downloaded` and `seeding_secs` (lifetime counters move only via their `add_*` methods).
     pub fn upsert_torrent(&self, t: &StoredTorrent) -> Result<(), EngineError> {
         self.conn()
             .execute(
                 "INSERT INTO torrents (id, name, metainfo, magnet, save_path, desired_state,
-                   only_files, owns_files, added_at, completed_at, uploaded, downloaded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   only_files, owns_files, added_at, completed_at, uploaded, downloaded,
+                   queue_pos, seed_ratio, seed_minutes, seeding_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(id) DO UPDATE SET
                    name = excluded.name, metainfo = excluded.metainfo, magnet = excluded.magnet,
                    save_path = excluded.save_path, desired_state = excluded.desired_state,
                    only_files = excluded.only_files, owns_files = excluded.owns_files,
-                   completed_at = excluded.completed_at",
+                   completed_at = excluded.completed_at, queue_pos = excluded.queue_pos,
+                   seed_ratio = excluded.seed_ratio, seed_minutes = excluded.seed_minutes",
                 params![
                     t.id.as_str(),
                     t.name,
@@ -342,6 +367,10 @@ impl Store {
                     t.completed_at,
                     to_i64(t.uploaded),
                     to_i64(t.downloaded),
+                    t.queue_pos,
+                    t.seed_ratio,
+                    t.seed_minutes,
+                    to_i64(t.seeding_secs),
                 ],
             )
             .map_err(map_err)?;
@@ -414,6 +443,38 @@ impl Store {
             id,
             "UPDATE torrents SET completed_at = ?2 WHERE id = ?1",
             &[&id.as_str(), &at],
+        )
+    }
+
+    pub fn set_queue_pos(&self, id: &TorrentId, pos: Option<u32>) -> Result<(), EngineError> {
+        self.update_one(
+            id,
+            "UPDATE torrents SET queue_pos = ?2 WHERE id = ?1",
+            &[&id.as_str(), &pos],
+        )
+    }
+
+    /// Per-torrent seeding goals; `None` falls back to the global setting.
+    pub fn set_seed_options(
+        &self,
+        id: &TorrentId,
+        ratio: Option<f64>,
+        minutes: Option<u32>,
+    ) -> Result<(), EngineError> {
+        self.update_one(
+            id,
+            "UPDATE torrents SET seed_ratio = ?2, seed_minutes = ?3 WHERE id = ?1",
+            &[&id.as_str(), &ratio, &minutes],
+        )
+    }
+
+    /// Adds to the lifetime seeding time, saturating at i64::MAX.
+    pub fn add_seeding_secs(&self, id: &TorrentId, secs: u64) -> Result<(), EngineError> {
+        self.update_one(
+            id,
+            "UPDATE torrents SET seeding_secs = CASE WHEN ?2 > 9223372036854775807 - seeding_secs
+               THEN 9223372036854775807 ELSE seeding_secs + ?2 END WHERE id = ?1",
+            &[&id.as_str(), &to_i64(secs)],
         )
     }
 

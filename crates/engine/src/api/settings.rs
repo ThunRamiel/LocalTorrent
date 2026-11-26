@@ -29,7 +29,45 @@ pub struct Limits {
     pub up_kibps: Option<u32>,
 }
 
+/// Global seeding goals (§13, E7). A torrent that reaches either one is paused as `Completed`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Seeding {
+    /// Lifetime uploaded / downloaded (downloaded = torrent size when nothing was downloaded).
+    pub ratio: Option<f64>,
+    pub minutes: Option<u32>,
+}
+
+/// Active-torrent slots (§13, E7). 0 = unlimited. Torrents beyond a limit are `Queued`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Queue {
+    pub max_active_downloads: u32,
+    pub max_active_seeds: u32,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            max_active_downloads: 3,
+            max_active_seeds: 5,
+        }
+    }
+}
+
+/// Interface binding / VPN kill switch (§12). Applies on next start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    /// `NetInterface::id`. When set, all traffic is bound to its address and nothing runs
+    /// while that address is missing (fail closed).
+    pub bind_interface: Option<String>,
+    /// Resume transfers automatically when the interface comes back. When off they come back
+    /// paused until the user resumes them.
+    pub kill_switch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub download_dir: PathBuf,
@@ -42,6 +80,13 @@ pub struct Settings {
     pub dht: bool,
     /// Applies on next start.
     pub upnp: bool,
+    #[serde(default)]
+    pub seeding: Seeding,
+    #[serde(default)]
+    pub queue: Queue,
+    /// Applies on next start.
+    #[serde(default)]
+    pub network: Network,
 }
 
 impl Settings {
@@ -55,6 +100,9 @@ impl Settings {
             listen_port: 50413,
             dht: true,
             upnp: true,
+            seeding: Seeding::default(),
+            queue: Queue::default(),
+            network: Network::default(),
         }
     }
 }
@@ -71,6 +119,9 @@ pub struct SettingsPatch {
     pub listen_port: Option<u16>,
     pub dht: Option<bool>,
     pub upnp: Option<bool>,
+    pub seeding: Option<Seeding>,
+    pub queue: Option<Queue>,
+    pub network: Option<Network>,
 }
 
 #[derive(Debug, Clone, Serialize)]

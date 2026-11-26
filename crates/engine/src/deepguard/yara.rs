@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     sync::OnceLock,
     time::Duration,
 };
@@ -104,26 +104,38 @@ pub fn scan_bytes(data: &[u8], location: Option<&str>) -> Result<Vec<Finding>, S
         .collect())
 }
 
-/// Scans a file with bounded memory. Returns findings and whether only part was scanned.
-pub fn scan_file(file: &mut File, len: u64) -> Result<(Vec<Finding>, bool), String> {
-    let read = |file: &mut File, off: u64, n: u64| -> Result<Vec<u8>, String> {
-        file.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+/// The bounded content both YARA and the antivirus layer see: the whole file up to
+/// `FULL_SCAN_MAX`, else the first and last `PART_LEN`. Returns the ranges and whether partial.
+pub fn read_ranges(file: &mut File, len: u64) -> io::Result<(Vec<Vec<u8>>, bool)> {
+    let read = |file: &mut File, off: u64, n: u64| -> io::Result<Vec<u8>> {
+        file.seek(SeekFrom::Start(off))?;
         let mut buf = Vec::with_capacity(n as usize);
-        file.take(n)
-            .read_to_end(&mut buf)
-            .map_err(|e| e.to_string())?;
+        file.take(n).read_to_end(&mut buf)?;
         Ok(buf)
     };
     if len <= FULL_SCAN_MAX {
-        return Ok((scan_bytes(&read(file, 0, len)?, None)?, false));
+        return Ok((vec![read(file, 0, len)?], false));
     }
-    let mut findings = scan_bytes(&read(file, 0, PART_LEN)?, None)?;
-    for f in scan_bytes(&read(file, len - PART_LEN, PART_LEN)?, None)? {
-        if !findings.iter().any(|g| g.id == f.id) {
-            findings.push(f);
+    Ok((
+        vec![
+            read(file, 0, PART_LEN)?,
+            read(file, len - PART_LEN, PART_LEN)?,
+        ],
+        true,
+    ))
+}
+
+/// YARA over the ranges from `read_ranges`, one finding per rule.
+pub fn scan_ranges(ranges: &[Vec<u8>]) -> Result<Vec<Finding>, String> {
+    let mut findings: Vec<Finding> = Vec::new();
+    for r in ranges {
+        for f in scan_bytes(r, None)? {
+            if !findings.iter().any(|g| g.id == f.id) {
+                findings.push(f);
+            }
         }
     }
-    Ok((findings, true))
+    Ok(findings)
 }
 
 /// Benign test line: an encoded PowerShell command whose payload is Base64 of UTF-16LE

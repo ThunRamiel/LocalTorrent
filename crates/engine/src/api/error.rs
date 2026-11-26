@@ -51,6 +51,9 @@ pub enum StorageError {
     FileExists(PathBuf),
     #[error("invalid path: {0}")]
     PathInvalid(String),
+    /// The torrent's save folder is gone (e.g. a drive that is not connected).
+    #[error("folder is missing: {}", .0.display())]
+    PathMissing(PathBuf),
     #[error("{} file(s) could not be deleted", .0.len())]
     PartialDelete(Vec<PathBuf>),
     #[error("i/o error: {0}")]
@@ -104,6 +107,7 @@ pub const ALL_CODES: &[&str] = &[
     "storage.blocked_by_av",
     "storage.file_exists",
     "storage.path_invalid",
+    "storage.path_missing",
     "storage.partial_delete",
     "storage.io",
     "network.bind_failed",
@@ -114,6 +118,9 @@ pub const ALL_CODES: &[&str] = &[
     "security.scan_failed",
     "internal",
 ];
+
+/// Codes used only in `notice` events (not errors). Translated like error codes.
+pub const NOTICE_CODES: &[&str] = &["network.interface_up"];
 
 impl EngineError {
     pub fn code(&self) -> &'static str {
@@ -132,6 +139,7 @@ impl EngineError {
                 StorageError::BlockedByAv => "storage.blocked_by_av",
                 StorageError::FileExists(_) => "storage.file_exists",
                 StorageError::PathInvalid(_) => "storage.path_invalid",
+                StorageError::PathMissing(_) => "storage.path_missing",
                 StorageError::PartialDelete(_) => "storage.partial_delete",
                 StorageError::Io(_) => "storage.io",
             },
@@ -215,6 +223,7 @@ mod tests {
             StorageError::BlockedByAv.into(),
             StorageError::FileExists("a".into()).into(),
             StorageError::PathInvalid("a".into()).into(),
+            StorageError::PathMissing("a".into()).into(),
             StorageError::PartialDelete(vec!["a".into()]).into(),
             StorageError::Io("a".into()).into(),
             NetworkError::BindFailed("a".into()).into(),
@@ -254,7 +263,7 @@ mod tests {
         for lang in ["pl", "en"] {
             let text = std::fs::read_to_string(format!("{root}/{lang}.json")).unwrap();
             let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-            for code in ALL_CODES {
+            for code in ALL_CODES.iter().chain(NOTICE_CODES) {
                 assert!(
                     json["errors"][code].is_string(),
                     "missing translation errors.\"{code}\" in {lang}.json"

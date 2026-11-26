@@ -24,6 +24,10 @@ fn torrent(s: &str, added_at: i64) -> StoredTorrent {
         completed_at: None,
         uploaded: 0,
         downloaded: 0,
+        queue_pos: None,
+        seed_ratio: None,
+        seed_minutes: None,
+        seeding_secs: 0,
     }
 }
 
@@ -351,7 +355,13 @@ fn durable_after_drop_without_close() {
         // Leak instead of drop: simulates a crash (no close, no WAL checkpoint).
         std::mem::forget(s);
     }
-    let s = Store::open(&path).unwrap();
+    // The leaked connection still holds the instance lock, so open a copy of the files as a
+    // crash would leave them.
+    let copy = path.with_file_name("copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    let wal = |p: &Path| PathBuf::from(format!("{}-wal", p.display()));
+    std::fs::copy(wal(&path), wal(&copy)).unwrap();
+    let s = Store::open(&copy).unwrap();
     let got = s.torrents().unwrap().remove(0);
     assert_eq!((got.uploaded, got.downloaded), (7, 8));
     assert_eq!(s.load_settings(&defaults()).unwrap(), Some(defaults()));
@@ -381,4 +391,78 @@ fn sqlite_errors_map_to_storage_codes() {
 fn store_is_send_sync() {
     fn assert<T: Send + Sync>() {}
     assert::<Store>();
+}
+
+#[test]
+fn queue_seed_options_and_seeding_secs() {
+    let (_d, p) = tmp();
+    let s = Store::open(&p).unwrap();
+    let a = id(A);
+    s.upsert_torrent(&StoredTorrent {
+        queue_pos: Some(4),
+        seed_ratio: Some(1.5),
+        seed_minutes: Some(90),
+        seeding_secs: 999, // a new row takes the given value
+        ..torrent(A, 1)
+    })
+    .unwrap();
+    let got = s.torrents().unwrap().remove(0);
+    assert_eq!(
+        (
+            got.queue_pos,
+            got.seed_ratio,
+            got.seed_minutes,
+            got.seeding_secs
+        ),
+        (Some(4), Some(1.5), Some(90), 999)
+    );
+
+    s.set_queue_pos(&a, Some(0)).unwrap();
+    s.set_seed_options(&a, None, Some(5)).unwrap();
+    s.add_seeding_secs(&a, 1).unwrap();
+    s.add_seeding_secs(&a, u64::MAX).unwrap(); // saturates
+    let got = s.torrents().unwrap().remove(0);
+    assert_eq!(
+        (
+            got.queue_pos,
+            got.seed_ratio,
+            got.seed_minutes,
+            got.seeding_secs
+        ),
+        (Some(0), None, Some(5), i64::MAX as u64)
+    );
+
+    // Upsert of an existing row keeps the counter but takes the user options.
+    s.upsert_torrent(&StoredTorrent {
+        queue_pos: Some(2),
+        seeding_secs: 0,
+        ..torrent(A, 1)
+    })
+    .unwrap();
+    let got = s.torrents().unwrap().remove(0);
+    assert_eq!(got.seeding_secs, i64::MAX as u64);
+    assert_eq!((got.queue_pos, got.seed_minutes), (Some(2), None));
+
+    let b = id(B);
+    for r in [
+        s.set_queue_pos(&b, Some(1)),
+        s.set_seed_options(&b, Some(1.0), None),
+        s.add_seeding_secs(&b, 1),
+    ] {
+        assert_eq!(r.unwrap_err().code(), "torrent.not_found");
+    }
+}
+
+#[test]
+fn second_open_of_the_same_db_is_refused_until_closed() {
+    let (_d, path) = tmp();
+    let s = Store::open(&path).unwrap();
+    let err = Store::open(&path)
+        .err()
+        .expect("second instance must be refused");
+    assert_eq!(err.code(), "storage.file_locked");
+    // The first instance still works after the refused open.
+    s.upsert_torrent(&torrent(A, 1)).unwrap();
+    drop(s);
+    assert_eq!(Store::open(&path).unwrap().torrents().unwrap().len(), 1);
 }
