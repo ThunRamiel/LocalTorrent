@@ -44,10 +44,12 @@ pub mod peers;
 pub mod stats;
 
 use std::{
+    any::Any,
     borrow::Cow,
     collections::HashSet,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
+    panic::AssertUnwindSafe,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -58,6 +60,7 @@ use std::{
 use anyhow::{Context, bail};
 use buffers::{ByteBuf, ByteBufOwned};
 use clone_to_owned::CloneToOwned;
+use futures::FutureExt;
 use librqbit_core::{
     constants::CHUNK_SIZE,
     hash_id::Id20,
@@ -509,14 +512,19 @@ impl TorrentStateLive {
         );
         let requester = handler.task_peer_chunk_requester();
 
-        let res = tokio::select! {
-            r = requester => {r}
-            r = peer_connection.manage_peer_incoming(
-                rx,
-                checked_peer,
-                self.have_broadcast_tx.subscribe()
-            ) => {r}
-        };
+        let res = AssertUnwindSafe(async {
+            tokio::select! {
+                r = requester => {r}
+                r = peer_connection.manage_peer_incoming(
+                    rx,
+                    checked_peer,
+                    self.have_broadcast_tx.subscribe()
+                ) => {r}
+            }
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(peer_task_panicked);
 
         match res {
             // We disconnected the peer ourselves as we don't need it
@@ -587,10 +595,15 @@ impl TorrentStateLive {
             .counters
             .outgoing_connection_attempts
             .fetch_add(1, Ordering::Relaxed);
-        let res = tokio::select! {
-            r = requester => {r}
-            r = conn_manager => {r}
-        };
+        let res = AssertUnwindSafe(async {
+            tokio::select! {
+                r = requester => {r}
+                r = conn_manager => {r}
+            }
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(peer_task_panicked);
 
         match res {
             // We disconnected the peer ourselves as we don't need it
@@ -750,6 +763,7 @@ impl TorrentStateLive {
             fetched_bytes: self.stats.fetched_bytes.load(Relaxed),
             uploaded_bytes: self.stats.uploaded_bytes.load(Relaxed),
             total_piece_download_ms: self.stats.total_piece_download_ms.load(Relaxed),
+            hash_failed_pieces: self.stats.hash_failed_pieces.load(Relaxed),
             peer_stats: self.peers.stats(),
         }
     }
@@ -849,9 +863,6 @@ impl TorrentStateLive {
     }
 
     fn on_piece_completed(&self, id: ValidPieceIndex) -> anyhow::Result<()> {
-        if let Err(e) = self.files.on_piece_completed(id) {
-            debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
-        }
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
@@ -1261,6 +1272,20 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
+}
+
+/// Turns a panic in a peer task into a peer error, so on_peer_died() still runs. Without it
+/// the peer stays "live" forever and keeps its reserved pieces. Limit: a panic between
+/// take_inflight() and the hash verdict (storage/hash path) can still strand that one piece.
+/// Only effective with panic = "unwind".
+fn peer_task_panicked(payload: Box<dyn Any + Send>) -> crate::Result<()> {
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    error!("peer task panicked: {msg}");
+    Err(Error::Anyhow(anyhow::anyhow!("peer task panicked: {msg}")))
 }
 
 impl PeerHandler {
@@ -1939,6 +1964,18 @@ impl PeerHandler {
                 .with_context(|| format!("error checking piece={index}"))?
             {
                 true => {
+                    // The storage must accept the piece before it is marked as had,
+                    // otherwise a failed piece could still be reported (and flushed) as had.
+                    if let Err(e) = state.files.on_piece_completed(chunk_info.piece_index) {
+                        error!(
+                            id = state.shared.id,
+                            info_hash = ?state.shared.info_hash,
+                            "FATAL: storage failed on_piece_completed() for piece={index}: {e:#}"
+                        );
+                        return state.on_fatal_error(e.context(format!(
+                            "storage on_piece_completed failed for piece={index}"
+                        )));
+                    }
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_pieces_mut()?
@@ -1990,6 +2027,10 @@ impl PeerHandler {
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
+                    state
+                        .stats
+                        .hash_failed_pieces
+                        .fetch_add(1, Ordering::Relaxed);
                     state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -19,14 +19,16 @@ use tokio::time::{interval, timeout};
 use tracing::info;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, ManagedTorrentShared, Session, SessionOptions, create_torrent,
+    AddTorrent, AddTorrentOptions, ManagedTorrentShared, Session, SessionOptions,
+    TorrentStatsState, create_torrent,
     listen::{ListenerMode, ListenerOptions},
     scheduler::{
         DefaultScheduler, PieceScheduler, SchedulerContext, SchedulerDecision, ValidPieceIndex,
     },
     spawn_utils::BlockingSpawner,
     storage::{
-        StorageFactory, StorageFactoryExt, TorrentStorage, filesystem::FilesystemStorageFactory,
+        BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage,
+        filesystem::FilesystemStorageFactory,
     },
     tests::test_util::{
         TestPeerMetadata, create_default_random_dir_with_torrents, setup_test_logging,
@@ -52,6 +54,10 @@ struct Observed {
     writes: AtomicU64,
     first_write_at: Mutex<Option<Instant>>,
     completed: Mutex<Vec<u32>>,
+    /// Fault injection: every on_piece_completed() fails (after being recorded).
+    fail_completion: AtomicBool,
+    /// Fault injection: the next read returns one flipped byte (one-shot).
+    corrupt_next_read: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -101,7 +107,15 @@ impl TorrentStorage for CheckingStorage {
     }
 
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-        self.inner.pread_exact(file_id, offset, buf)
+        self.inner.pread_exact(file_id, offset, buf)?;
+        if self
+            .observed
+            .corrupt_next_read
+            .swap(false, Ordering::Relaxed)
+        {
+            buf[0] ^= 0xff;
+        }
+        Ok(())
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
@@ -140,6 +154,9 @@ impl TorrentStorage for CheckingStorage {
 
     fn on_piece_completed(&self, piece: ValidPieceIndex) -> anyhow::Result<()> {
         self.observed.completed.lock().unwrap().push(piece.get());
+        if self.observed.fail_completion.load(Ordering::Relaxed) {
+            bail!("injected on_piece_completed failure");
+        }
         self.inner.on_piece_completed(piece)
     }
 }
@@ -174,7 +191,7 @@ async fn fixture(server_ids: &[u8]) -> Fixture {
     let mut peers = Vec::new();
     let mut servers = Vec::new();
     for &id in server_ids {
-        let (s, addr) = start_server(torrent.clone(), source.path(), id)
+        let (s, addr) = start_server(torrent.clone(), source.path(), id, None)
             .await
             .unwrap();
         peers.push(addr);
@@ -194,6 +211,7 @@ async fn start_server(
     torrent: Bytes,
     dir: &Path,
     server_id: u8,
+    storage_factory: Option<BoxStorageFactory>,
 ) -> anyhow::Result<(Arc<Session>, SocketAddr)> {
     let mut peer_id = TestPeerMetadata {
         server_id,
@@ -225,6 +243,7 @@ async fn start_server(
             Some(AddTorrentOptions {
                 overwrite: true,
                 output_folder: Some(dir.to_str().unwrap().to_owned()),
+                storage_factory,
                 ..Default::default()
             }),
         )
@@ -260,8 +279,25 @@ struct Download {
 }
 
 async fn download(fx: &Fixture, scheduler: Arc<dyn PieceScheduler>) -> Download {
+    let start = Instant::now();
+    let d = start_download(fx, scheduler, Arc::new(Observed::default())).await;
+    timeout(Duration::from_secs(120), d.handle.wait_until_completed())
+        .await
+        .expect("download timed out")
+        .expect("download failed");
+    Download {
+        elapsed: start.elapsed(),
+        ..d
+    }
+}
+
+/// Adds the torrent to a fresh client session without waiting (`elapsed` is zero).
+async fn start_download(
+    fx: &Fixture,
+    scheduler: Arc<dyn PieceScheduler>,
+    observed: Arc<Observed>,
+) -> Download {
     let out = tempfile::TempDir::with_prefix("rqbit_sched_client").unwrap();
-    let observed = Arc::new(Observed::default());
     let session = Session::new_with_opts(
         out.path().to_owned(),
         SessionOptions {
@@ -272,7 +308,6 @@ async fn download(fx: &Fixture, scheduler: Arc<dyn PieceScheduler>) -> Download 
     )
     .await
     .unwrap();
-    let start = Instant::now();
     let handle = session
         .add_torrent(
             AddTorrent::TorrentFileBytes(fx.torrent.clone()),
@@ -294,16 +329,12 @@ async fn download(fx: &Fixture, scheduler: Arc<dyn PieceScheduler>) -> Download 
         .unwrap()
         .into_handle()
         .unwrap();
-    timeout(Duration::from_secs(120), handle.wait_until_completed())
-        .await
-        .expect("download timed out")
-        .expect("download failed");
     Download {
         session,
         handle,
         out,
         observed,
-        elapsed: start.elapsed(),
+        elapsed: Duration::ZERO,
     }
 }
 
@@ -335,6 +366,12 @@ impl Download {
                 e + p.counters.errors,
             )
         })
+    }
+
+    /// Read through the public stats API.
+    fn hash_failed(&self) -> u64 {
+        let live = self.handle.stats().live.expect("torrent should be live");
+        live.snapshot.hash_failed_pieces
     }
 
     fn completed(&self) -> Vec<u32> {
@@ -493,8 +530,9 @@ async fn test_spike_e2e_invalid_decisions_harmless() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_spike_e2e_hash_verification_with_scheduler() {
     // Fault injection is probabilistic and a download takes well under a second, so a
-    // single attempt may see no corrupt block. Every attempt is fully verified; we stop at
-    // the first attempt in which corrupt blocks actually arrived.
+    // single attempt may see no failed hash check. Every attempt is fully verified; we stop
+    // at the first attempt in which the hash-fail counter moved. The deterministic
+    // counter test is test_e3_hash_fail_counter_deterministic.
     for attempt in 1..=10 {
         // Odd ids send garbage for 5% of chunks; even ids keep the download completable.
         let fx = fixture(&[1, 3, 5, 7, 0, 2]).await;
@@ -508,14 +546,18 @@ async fn test_spike_e2e_hash_verification_with_scheduler() {
         assert_eq!(completed.len(), uniq.len(), "no piece completed twice");
         let corrupt = d.observed.corrupt_writes.load(Ordering::Relaxed);
         let writes = d.observed.writes.load(Ordering::Relaxed);
+        let hash_failed = d.hash_failed();
         println!(
-            "SPIKE_OBSERVATION hash attempt={attempt} corrupt_writes={corrupt} writes={writes}"
+            "SPIKE_OBSERVATION hash attempt={attempt} corrupt_writes={corrupt} writes={writes} hash_failed={hash_failed}"
         );
-        if corrupt > 0 {
+        // A failed check needs a corrupt block in storage. The converse does not hold: a
+        // corrupt block can be overwritten by a stealing peer before its piece completes.
+        assert!(hash_failed == 0 || corrupt > 0);
+        if hash_failed > 0 {
             return;
         }
     }
-    panic!("no corrupt block was delivered in 10 attempts; the hash path was not exercised");
+    panic!("no hash check failed in 10 attempts; the hash path was not exercised");
 }
 
 /// 14. Nothing for 3s (< 10s peer read timeout): same connection, no errors, resumes.
@@ -561,4 +603,114 @@ async fn test_spike_e2e_nothing_15s_documents_timeout() {
     );
     assert!(resume >= Duration::from_secs(15));
     drop(d.session);
+}
+
+// ---------------------------------------------------------------------------
+// E3 engine hardening (LocalTorrent)
+// ---------------------------------------------------------------------------
+
+/// A storage error in on_piece_completed() puts the torrent into the error state, with
+/// the storage message preserved, and nothing is reported as completed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e3_on_piece_completed_error_is_fatal() {
+    // One seeder: pieces complete one at a time on one peer task, so exactly one
+    // on_piece_completed() call happens before the torrent stops.
+    let fx = fixture(&[0]).await;
+    let observed = Arc::new(Observed::default());
+    observed.fail_completion.store(true, Ordering::Relaxed);
+    let d = start_download(&fx, Arc::new(DefaultScheduler), observed.clone()).await;
+
+    let stats = timeout(Duration::from_secs(30), async {
+        loop {
+            let stats = d.handle.stats();
+            if matches!(stats.state, TorrentStatsState::Error) {
+                return stats;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("torrent did not enter the error state");
+
+    let error = stats.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("injected on_piece_completed failure"),
+        "storage error not preserved: {error}"
+    );
+    assert!(!stats.finished);
+    assert_eq!(stats.progress_bytes, 0);
+    assert!(stats.live.is_none());
+    assert!(d.handle.live().is_none());
+    assert!(d.handle.wait_until_completed().await.is_err());
+    assert_eq!(observed.completed.lock().unwrap().len(), 1);
+}
+
+/// One corrupted block served by the only seeder: exactly one failed hash check is
+/// counted in the public stats, and the piece is downloaded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e3_hash_fail_counter_deterministic() {
+    let mut fx = fixture(&[]).await;
+    let seeder = Arc::new(Observed::default());
+    let (s, addr) = start_server(
+        fx.torrent.clone(),
+        fx.source.path(),
+        0,
+        Some(
+            CheckingFactory {
+                source_dir: fx.source.path().to_owned(),
+                observed: seeder.clone(),
+            }
+            .boxed(),
+        ),
+    )
+    .await
+    .unwrap();
+    fx.peers.push(addr);
+    fx._servers.push(s);
+    // Armed only now, so the seeder's own initial check reads clean data. With a single
+    // peer no other peer can steal (and overwrite) the corrupted piece.
+    seeder.corrupt_next_read.store(true, Ordering::Relaxed);
+
+    // Includes the upstream reconnect backoff (>= 10 s) after the bogus-peer disconnect.
+    let d = download(&fx, Arc::new(DefaultScheduler)).await;
+    d.assert_identical(&fx);
+    assert!(
+        !seeder.corrupt_next_read.load(Ordering::Relaxed),
+        "fault was not injected"
+    );
+    assert_eq!(d.hash_failed(), 1);
+    assert_eq!(d.observed.corrupt_writes.load(Ordering::Relaxed), 1);
+    let (_, errors) = d.peer_counters();
+    assert!(errors >= 1, "the seeder should have been dropped as bogus");
+}
+
+/// Panics once in select(), on the peer task, while that peer holds an in-flight piece.
+#[derive(Default)]
+struct PanicOnceWithInflight {
+    panicked: AtomicBool,
+}
+
+impl PieceScheduler for PanicOnceWithInflight {
+    fn select(&self, ctx: &SchedulerContext<'_>) -> SchedulerDecision {
+        let owns_inflight = ctx.inflight.iter().any(|(_, peer, _)| peer == ctx.peer);
+        if owns_inflight && !self.panicked.swap(true, Ordering::Relaxed) {
+            panic!("injected scheduler panic");
+        }
+        SchedulerDecision::Default
+    }
+}
+
+/// A panicking peer task must not leak its reservations or its live peer entry: with a
+/// single seeder the download can only finish if the peer is cleaned up and reconnected.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_e3_peer_task_panic_cleans_up() {
+    let fx = fixture(&[0]).await;
+    let s = Arc::new(PanicOnceWithInflight::default());
+    // Includes the upstream reconnect backoff (>= 10 s).
+    let d = download(&fx, s.clone()).await;
+    d.assert_identical(&fx);
+    assert!(s.panicked.load(Ordering::Relaxed));
+    let (connections, errors) = d.peer_counters();
+    assert!(connections >= 2, "the peer should have been reconnected");
+    assert!(errors >= 1, "the panic should count as a peer error");
 }

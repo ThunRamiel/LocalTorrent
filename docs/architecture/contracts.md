@@ -199,7 +199,7 @@ Code catalog v1, which lives in `engine::api::codes` from E2:
 Verified facts about the engine:
 - Chunks are written **before** the piece hash check, at `torrent_state/live/mod.rs` (write ~1885, `check_piece` ~1936).
 - A failed write is already fatal for the torrent upstream.
-- `on_piece_completed` errors are only logged at debug level (`live/mod.rs:851`).
+- Upstream logged `on_piece_completed` errors only at debug level. **E3 patch:** the storage hook now runs before the piece is marked as had, and its error is fatal for the torrent.
 - The have-bit is set in memory at `mark_piece_hash_ok`, before `on_piece_completed`. The bitfield flusher can persist it before that piece's data is synced.
 - Filesystem storage never calls fsync.
 - Fastresume works only with a librqbit persistence store (`session.rs:661-690`). Its `BitVFactory` and `session_persistence` modules are private, so our own store cannot be plugged in without a patch.
@@ -211,9 +211,9 @@ Contract:
    - (a) a public hook for the have-bitfield store, so it lives under our data directory;
    - (b) a storage `sync` before the bitfield is flushed, so a have-bit is never persisted before its piece data is fsynced.
 
-   E6 re-enables fastresume only after kill-during-download tests pass.
+   E6 re-enables fastresume only after kill-during-download tests pass. It must also re-check one E3 leftover: after a fatal storage error, the failed piece keeps chunks marked downloaded while being neither in flight nor had. That is harmless today, because the live state is dropped and a restart re-checks everything.
 4. **E3 patch:** a failing `on_piece_completed` puts the torrent in `Error(storage.*)`. Downloading never continues silently.
-5. **E3 patch:** a hash-fail hook. Failures are counted in `TorrentDetails`, logged at debug, and passed to E9 as input.
+5. **E3 patch:** hash failures are counted (`StatsSnapshot::hash_failed_pieces`, exposed in `TorrentDetails`), not reported through a callback. Upstream logs each failure at warn level. E9 reads the counter.
 6. Session persistence uses **our SQLite** (§11) as the single source of truth. On start, Core re-adds each torrent with its stored metainfo, `overwrite=true` and its `desired_state`.
 
 ### 8.4 Path policy (Core in E4, Storage re-checks in E6)

@@ -1,6 +1,10 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Vendor patch 4 (see vendor/rqbit/VENDOR.md) only works with unwinding panics.
+#[cfg(panic = "abort")]
+compile_error!("LocalTorrent must be built with panic = \"unwind\"");
+
 use engine::api::{Settings, UiError};
 use tauri::Manager;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -12,6 +16,7 @@ fn get_settings(app: tauri::AppHandle) -> Result<Settings, UiError> {
     let dir = app
         .path()
         .download_dir()
+        .map(|d| d.join("LocalTorrent"))
         .map_err(|e| engine::api::EngineError::Internal(format!("no download dir: {e}")))?;
     Ok(Settings::with_download_dir(dir))
 }

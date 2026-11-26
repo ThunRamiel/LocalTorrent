@@ -1005,7 +1005,12 @@ impl Session {
                             );
                         }
                         Err(e) => {
-                            warn!("error accepting: {e:#}");
+                            // During shutdown the listener (e.g. the uTP dispatcher) dies first.
+                            if session.upgrade().is_none_or(|s| s.cancellation_token.is_cancelled()) {
+                                debug!("error accepting during shutdown: {e:#}");
+                            } else {
+                                warn!("error accepting: {e:#}");
+                            }
                             // Whatever is the reason, ensure we are not stuck trying to
                             // accept indefinitely.
                             tokio::time::sleep(Duration::from_secs(10)).await;

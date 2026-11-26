@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="pl" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalTorrent: makieta UI</title>
+<style>
+/* Design tokens. The accent is the amber of the "verified piece" in the logo. */
+:root {
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --accent: #f5a524; --accent-ink: #1a1203;
+  --ok: #3ccf91; --warn: #f5a524; --bad: #f06a6a; --info: #6aa8f0;
+  --radius: 8px;
+}
+:root[data-theme="dark"] {
+  --bg: #0f1115; --panel: #151820; --panel-2: #1b1f29; --line: #252a35; --line-2: #2f3542;
+  --fg: #e6e8ec; --fg-2: #a6adba; --fg-3: #6c7483; --row-hover: #1a1e27; --row-sel: #222838;
+  --piece-empty: #232834; --piece-have: #d9dde4;
+}
+:root[data-theme="light"] {
+  --bg: #f4f5f7; --panel: #ffffff; --panel-2: #f8f9fb; --line: #e4e7ec; --line-2: #d5d9e0;
+  --fg: #171a21; --fg-2: #4d5565; --fg-3: #8a92a1; --row-hover: #f3f5f8; --row-sel: #e9eef8;
+  --piece-empty: #e3e6eb; --piece-have: #2b313d;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 13px/1.4 var(--font); -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; }
+.num { font-variant-numeric: tabular-nums; }
+
+.app { display: grid; grid-template-columns: 216px 1fr; grid-template-rows: 48px 1fr; height: 100vh; }
+
+/* Top bar */
+.top { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; width: 192px; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--panel-2); cursor: pointer; }
+.btn:hover { border-color: var(--fg-3); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+.icon-btn { width: 30px; padding: 0; justify-content: center; }
+.search { flex: 1; max-width: 360px; height: 30px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--bg); color: var(--fg); padding: 0 10px; font: inherit; }
+.spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line-2); color: var(--fg-2); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+
+/* Sidebar */
+.side { border-right: 1px solid var(--line); background: var(--panel); padding: 12px 8px; display: flex; flex-direction: column; gap: 2px; overflow: auto; }
+.side h6 { margin: 14px 8px 6px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--fg-3); }
+.nav { display: flex; align-items: center; justify-content: space-between; height: 30px; padding: 0 10px; border-radius: 6px; color: var(--fg-2); cursor: pointer; border: 0; background: none; text-align: left; width: 100%; }
+.nav:hover { background: var(--row-hover); color: var(--fg); }
+.nav.active { background: var(--row-sel); color: var(--fg); font-weight: 600; }
+.nav .count { font-size: 11px; color: var(--fg-3); }
+.nav .count.alert { color: var(--warn); font-weight: 600; }
+.rates { margin-top: auto; padding: 10px; border-top: 1px solid var(--line); display: grid; gap: 8px; }
+.rate { display: flex; justify-content: space-between; font-size: 12px; color: var(--fg-2); }
+.rate b { color: var(--fg); font-weight: 600; }
+.spark { width: 100%; height: 36px; display: block; }
+
+/* Main */
+.main { display: grid; grid-template-rows: 1fr 300px; min-height: 0; }
+.table-wrap { overflow: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { position: sticky; top: 0; z-index: 1; background: var(--bg); text-align: left; font-weight: 500; font-size: 12px; color: var(--fg-3); padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th.r, td.r { text-align: right; }
+td { padding: 9px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--row-hover); }
+tbody tr.sel { background: var(--row-sel); box-shadow: inset 2px 0 0 var(--accent); }
+.name { max-width: 380px; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.sub { color: var(--fg-3); font-size: 12px; }
+
+/* Signature element: progress drawn as a piece strip, not a smooth bar. */
+.strip { display: grid; grid-template-columns: repeat(40, 1fr); gap: 1px; width: 160px; height: 8px; }
+.strip i { background: var(--piece-empty); border-radius: 1px; }
+.strip i.h { background: var(--piece-have); }
+.strip i.n { background: var(--accent); }
+.pct { font-size: 12px; color: var(--fg-2); margin-left: 8px; width: 40px; display: inline-block; text-align: right; }
+
+.state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.s-down { color: var(--info); } .s-seed { color: var(--ok); } .s-pause { color: var(--fg-3); } .s-check { color: var(--warn); } .s-err { color: var(--bad); }
+
+.guard { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-2); color: var(--fg-2); }
+.guard.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.guard.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: color-mix(in srgb, var(--warn) 8%, transparent); }
+.guard.wait { color: var(--fg-3); }
+
+/* Details panel */
+.details { border-top: 1px solid var(--line); background: var(--panel); display: grid; grid-template-rows: 38px 1fr; min-height: 0; }
+.tabs { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+.tab { border: 0; background: none; padding: 0 12px; height: 37px; cursor: pointer; color: var(--fg-2); border-bottom: 2px solid transparent; }
+.tab.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+.pane { padding: 14px 16px; overflow: auto; }
+.overview { display: grid; grid-template-columns: 1fr 300px; gap: 20px; }
+.kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; align-content: start; }
+.kv dt { color: var(--fg-3); }
+.kv dd { margin: 0; }
+.map-title { display: flex; justify-content: space-between; color: var(--fg-3); font-size: 12px; margin-bottom: 8px; }
+.map { display: grid; grid-template-columns: repeat(30, 1fr); gap: 2px; }
+.map i { aspect-ratio: 1; background: var(--piece-empty); border-radius: 2px; }
+.map i.h { background: var(--piece-have); }
+.map i.n { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .map i.n { animation: none; } }
+
+.finding { display: grid; grid-template-columns: 22px 1fr auto; gap: 10px; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: var(--radius); margin-bottom: 8px; align-items: start; }
+.finding .lvl { width: 10px; height: 10px; border-radius: 3px; margin-top: 4px; }
+.finding p { margin: 2px 0 0; color: var(--fg-2); }
+.note { color: var(--fg-3); font-size: 12px; margin-top: 10px; }
+.hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="224" fill="#14171c"/><g fill="#e9ecef"><rect x="452" y="214" width="120" height="100" rx="22"/><rect x="452" y="338" width="120" height="100" rx="22"/><rect x="164" y="462" width="120" height="100" rx="22"/><rect x="452" y="462" width="120" height="100" rx="22"/><rect x="740" y="462" width="120" height="100" rx="22"/><rect x="308" y="586" width="120" height="100" rx="22"/><rect x="452" y="586" width="120" height="100" rx="22"/><rect x="596" y="586" width="120" height="100" rx="22"/></g><rect x="452" y="710" width="120" height="100" rx="22" fill="#f5a524"/></svg>
+      LocalTorrent
+    </div>
+    <button class="btn primary">＋ Dodaj</button>
+    <button class="btn icon-btn" title="Wstrzymaj zaznaczone">❚❚</button>
+    <button class="btn icon-btn" title="Wznów zaznaczone">▶</button>
+    <input class="search" placeholder="Filtruj po nazwie…" aria-label="Filtruj">
+    <div class="spacer"></div>
+    <span class="pill" title="Ruch przypięty do interfejsu VPN; kill-switch aktywny"><span class="dot"></span>VPN: WireGuard · kill-switch</span>
+    <span class="pill">Limit ↓ 20 MiB/s</span>
+    <button class="btn icon-btn" id="theme" title="Motyw jasny / ciemny">◐</button>
+    <button class="btn icon-btn" title="Ustawienia">⚙</button>
+  </header>
+
+  <nav class="side" aria-label="Filtry">
+    <button class="nav active">Wszystkie <span class="count">6</span></button>
+    <button class="nav">Pobierane <span class="count">2</span></button>
+    <button class="nav">Seedowane <span class="count">2</span></button>
+    <button class="nav">Wstrzymane <span class="count">1</span></button>
+    <button class="nav">Sprawdzane <span class="count">1</span></button>
+    <h6>DeepGuard</h6>
+    <button class="nav">Do przejrzenia <span class="count alert">1</span></button>
+    <button class="nav">Kwarantanna <span class="count">0</span></button>
+    <h6>Diagnostyka</h6>
+    <button class="nav">Log zdarzeń</button>
+    <div class="rates">
+      <div class="rate"><span>↓ Pobieranie</span><b class="num">18,4 MiB/s</b></div>
+      <div class="rate"><span>↑ Wysyłanie</span><b class="num">2,1 MiB/s</b></div>
+      <svg class="spark" viewBox="0 0 180 36" preserveAspectRatio="none" aria-hidden="true">
+        <polyline fill="none" stroke="var(--info)" stroke-width="1.5" points="0,30 15,26 30,28 45,18 60,20 75,12 90,14 105,9 120,11 135,7 150,10 165,6 180,8"/>
+        <polyline fill="none" stroke="var(--ok)" stroke-width="1.5" points="0,33 15,32 30,32 45,30 60,31 75,29 90,30 105,29 120,30 135,28 150,29 165,28 180,29"/>
+      </svg>
+    </div>
+  </nav>
+
+  <main class="main">
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>Nazwa</th><th>Postęp</th><th>Stan</th><th class="r">↓</th><th class="r">↑</th><th class="r">ETA</th><th class="r">Peery</th><th class="r">Ratio</th><th>DeepGuard</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <section class="details">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="ov">Przegląd</button>
+        <button class="tab" data-tab="files">Pliki</button>
+        <button class="tab" data-tab="peers">Peery</button>
+        <button class="tab" data-tab="sec">Bezpieczeństwo</button>
+        <button class="tab" data-tab="log">Log</button>
+      </div>
+      <div class="pane" id="pane"></div>
+    </section>
+  </main>
+</div>
+
+<script>
+// Mock data: legal test content only (Linux ISOs, public domain, CC films).
+const T = [
+  { n: "ubuntu-26.04-desktop-amd64.iso", s: "6,1 GiB", p: .62, st: ["s-down","Pobieranie"], d: "12,8 MiB/s", u: "1,2 MiB/s", eta: "3 min", peers: "48 (212)", r: "0,08", g: ["wait","po pobraniu"] },
+  { n: "debian-13.2.0-amd64-netinst.iso", s: "754 MiB", p: 1, st: ["s-seed","Seedowanie"], d: "—", u: "640 KiB/s", eta: "∞", peers: "9 (31)", r: "1,74", g: ["ok","brak znanych zagrożeń"] },
+  { n: "Big Buck Bunny (2008) 1080p", s: "2,3 GiB", p: .91, st: ["s-down","Pobieranie"], d: "5,6 MiB/s", u: "220 KiB/s", eta: "41 s", peers: "22 (90)", r: "0,12", g: ["wait","po pobraniu"] },
+  { n: "Night of the Living Dead (1968)", s: "1,4 GiB", p: 1, st: ["s-seed","Seedowanie"], d: "—", u: "80 KiB/s", eta: "∞", peers: "3 (12)", r: "0,61", g: ["warn","1 do przejrzenia"] },
+  { n: "fedora-workstation-44-x86_64.iso", s: "2,6 GiB", p: .33, st: ["s-pause","Wstrzymany"], d: "—", u: "—", eta: "—", peers: "0", r: "0,00", g: ["wait","po pobraniu"] },
+  { n: "archlinux-2026.11.01-x86_64.iso", s: "1,2 GiB", p: .48, st: ["s-check","Sprawdzanie"], d: "—", u: "—", eta: "—", peers: "0", r: "0,00", g: ["wait","po pobraniu"] },
+];
+let sel = 0, tab = "ov";
+
+// Deterministic pseudo-random piece pattern per torrent, so the strips look real but stable.
+function pieces(i, count, p) {
+  let x = (i + 1) * 9301;
+  return Array.from({ length: count }, (_, k) => {
+    x = (x * 49297 + 233280) % 233281;
+    const have = p >= 1 || (k / count < p * 1.15 && x / 233281 < p + .25);
+    return have ? "h" : "";
+  });
+}
+function strip(i, t) {
+  const ps = pieces(i, 40, t.p);
+  if (t.st[0] === "s-down") { const k = ps.indexOf(""); if (k >= 0) ps[k] = "n"; }
+  return `<span class="strip">${ps.map(c => `<i class="${c}"></i>`).join("")}</span>`;
+}
+function rows() {
+  document.getElementById("rows").innerHTML = T.map((t, i) => `
+    <tr class="${i === sel ? "sel" : ""}" data-i="${i}">
+      <td><div class="name">${t.n}</div><div class="sub">${t.s}</div></td>
+      <td><div style="display:flex;align-items:center">${strip(i, t)}<span class="pct num">${Math.round(t.p * 100)}%</span></div></td>
+      <td><span class="state ${t.st[0]}">${t.st[1]}</span></td>
+      <td class="r num">${t.d}</td><td class="r num">${t.u}</td><td class="r num">${t.eta}</td>
+      <td class="r num">${t.peers}</td><td class="r num">${t.r}</td>
+      <td><span class="guard ${t.g[0]}">${t.g[1]}</span></td>
+    </tr>`).join("");
+}
+function pane() {
+  const t = T[sel], el = document.getElementById("pane");
+  if (tab === "ov") {
+    const ps = pieces(sel, 240, t.p); if (t.st[0] === "s-down") ps.forEach((c, k) => { if (!c && k % 37 === 3) ps[k] = "n"; });
+    el.innerHTML = `<div class="overview">
+      <dl class="kv">
+        <dt>Nazwa</dt><dd>${t.n}</dd><dt>Rozmiar</dt><dd class="num">${t.s}</dd>
+        <dt>Zapis do</dt><dd>D:\\Pobrane</dd><dt>Stan</dt><dd><span class="state ${t.st[0]}">${t.st[1]}</span></dd>
+        <dt>Peery</dt><dd class="num">${t.peers}</dd><dt>Ratio / cel</dt><dd class="num">${t.r} / 2,00</dd>
+        <dt>Nieudane hashe</dt><dd class="num">0</dd><dt>Info-hash</dt><dd class="num sub">d016d558f3b9944505ae2a2ea87ec12749f3add9</dd>
+      </dl>
+      <div><div class="map-title"><span>Mapa fragmentów</span><span class="num">${Math.round(t.p * 100)}%</span></div>
+      <div class="map">${ps.map(c => `<i class="${c}"></i>`).join("")}</div>
+      <div class="note">Bursztynowe = pobierane teraz · jasne = zweryfikowane hashem</div></div></div>`;
+  } else if (tab === "sec") {
+    el.innerHTML = t.g[0] === "warn" ? `
+      <div class="finding"><span class="lvl" style="background:var(--warn)"></span>
+        <div><b>Podejrzane: plik wykonywalny w torrencie z filmem</b>
+        <p><code>extras/codec_installer.exe</code>: torrent zawiera wideo, a ten plik to program Windows (nagłówek PE). Defender: brak wykrycia. YARA: brak dopasowań.</p></div>
+        <div style="display:flex;gap:6px"><button class="btn">Przenieś do kwarantanny</button><button class="btn">Zostaw</button></div></div>
+      <div class="finding"><span class="lvl" style="background:var(--ok)"></span>
+        <div><b>night_of_the_living_dead_1968.mkv</b><p>Typ zgodny z rozszerzeniem (Matroska). Brak znanych zagrożeń.</p></div><span></span></div>
+      <div class="note">DeepGuard ocenia ryzyko. „Brak znanych zagrożeń” nie oznacza gwarancji bezpieczeństwa.</div>`
+      : `<div class="note">${t.p < 1 ? "Skan uruchomi się automatycznie po pobraniu i weryfikacji wszystkich wybranych plików." : "Brak znanych zagrożeń w 1 pliku. Ostatni skan: dziś 13:52 (Defender + YARA + heurystyki)."}</div>`;
+  } else {
+    el.innerHTML = `<div class="note">Widok „${document.querySelector(`[data-tab=${tab}]`).textContent}” w makiecie pominięty: lista w tym samym stylu co tabela główna.</div>`;
+  }
+}
+document.getElementById("rows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (tr) { sel = +tr.dataset.i; rows(); pane(); } });
+document.querySelector(".tabs").addEventListener("click", e => { const b = e.target.closest(".tab"); if (!b) return; tab = b.dataset.tab; document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === b)); pane(); });
+document.getElementById("theme").addEventListener("click", () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; });
+rows(); pane();
+</script>
+</body>
+</html>

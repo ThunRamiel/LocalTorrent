@@ -13,6 +13,8 @@ pub struct StatsSnapshot {
 
     pub downloaded_and_checked_pieces: u64,
     pub total_piece_download_ms: u64,
+    /// Pieces that failed the hash check since the torrent went live. Each is re-downloaded.
+    pub hash_failed_pieces: u64,
     pub peer_stats: AggregatePeerStats,
 }
 
