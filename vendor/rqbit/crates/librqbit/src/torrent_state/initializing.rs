@@ -125,7 +125,9 @@ impl TorrentStateInitializing {
                     for piece_id in claimed
                         .and_then(|s| s.first_one())
                         .into_iter()
-                        .chain(claimed.and_then(|s| s.last_one()))
+                        // Not bitvec last_one(): it overflows on an all-zero byte-aligned slice in
+                        // debug builds (bitvec 1.1.1), e.g. after a kill before the first flush.
+                        .chain(claimed.and_then(|s| s.iter().rposition(|b| *b)))
                         .map(|pid| pid + offset)
                     {
                         to_validate.set(piece_id, true);

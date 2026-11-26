@@ -16,6 +16,13 @@ anyhow = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 url = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
+# DeepGuard (E8)
+yara-x = { version = "=1.25.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp"] }
+zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3"

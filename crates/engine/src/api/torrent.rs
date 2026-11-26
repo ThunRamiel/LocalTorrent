@@ -23,6 +23,9 @@ pub struct EngineConfig {
     pub listen_ip: IpAddr,
     /// BEP 14 local service discovery (LAN multicast). On by default.
     pub local_discovery: bool,
+    /// Extra peers for every torrent restored from the database (peers are not persisted).
+    /// Empty by default; for tests and diagnostics.
+    pub initial_peers: Vec<SocketAddr>,
 }
 
 impl EngineConfig {
@@ -33,6 +36,7 @@ impl EngineConfig {
             metadata_timeout: Duration::from_secs(600),
             listen_ip: Ipv6Addr::UNSPECIFIED.into(),
             local_discovery: true,
+            initial_peers: Vec::new(),
         }
     }
 }

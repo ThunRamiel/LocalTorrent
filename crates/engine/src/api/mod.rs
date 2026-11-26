@@ -12,5 +12,5 @@ pub use error::{
 };
 pub use event::{EngineEvent, EventKind, SessionRates, StatsEntry, TorrentState, TorrentSummary};
 pub use ids::{FileIndex, QuarantineId, TorrentId};
-pub use settings::{Language, Limits, Settings, Theme};
+pub use settings::{Language, Limits, Settings, SettingsPatch, SettingsUpdate, Theme};
 pub use torrent::{AddOptions, AddSource, EngineConfig, FileEntry, PeerInfo, TorrentDetails};

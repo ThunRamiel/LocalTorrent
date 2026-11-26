@@ -7,16 +7,17 @@
 #[cfg(panic = "abort")]
 compile_error!("LocalTorrent must be built with panic = \"unwind\"");
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use engine::{
     Engine,
     api::{
-        AddOptions, AddSource, EngineConfig, EngineError, EngineEvent, EventKind, Language, Limits,
-        PeerInfo, Settings, Theme, TorrentDetails, TorrentId, TorrentSummary, UiError,
+        AddOptions, AddSource, EngineConfig, EngineError, EngineEvent, EventKind, PeerInfo,
+        Settings, SettingsPatch, SettingsUpdate, TorrentDetails, TorrentId, TorrentSummary,
+        UiError,
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::broadcast::error::RecvError;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -27,8 +28,6 @@ const MAX_TORRENT_B64: usize = 14 * 1024 * 1024;
 
 struct AppState {
     engine: Arc<Engine>,
-    // shortcut: settings live in memory until Storage persists them (E6).
-    settings: Mutex<Settings>,
 }
 
 type Cmd<T> = Result<T, UiError>;
@@ -92,68 +91,12 @@ fn torrent_peers(st: State<'_, AppState>, id: TorrentId) -> Cmd<Vec<PeerInfo>> {
 
 #[tauri::command]
 fn get_settings(st: State<'_, AppState>) -> Settings {
-    st.settings.lock().unwrap().clone()
-}
-
-/// The download folder is not changeable here yet: the session reads it once at start.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SettingsPatch {
-    language: Option<Language>,
-    theme: Option<Theme>,
-    limits: Option<Limits>,
-    listen_port: Option<u16>,
-    dht: Option<bool>,
-    upnp: Option<bool>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SettingsUpdate {
-    settings: Settings,
-    restart_required: Vec<&'static str>,
+    st.engine.settings()
 }
 
 #[tauri::command]
-fn update_settings(st: State<'_, AppState>, patch: SettingsPatch) -> Cmd<SettingsUpdate> {
-    let mut s = st.settings.lock().unwrap();
-    if let Some(v) = patch.listen_port
-        && v != 0
-        && v < 1024
-    {
-        return Err(invalid(
-            "listenPort",
-            "use 0 (any) or a port from 1024 to 65535",
-        ));
-    }
-    let mut restart = Vec::new();
-    if let Some(v) = patch.language {
-        s.language = v;
-    }
-    if let Some(v) = patch.theme {
-        s.theme = v;
-    }
-    // shortcut: limits are stored but not applied to the session until E7.
-    if let Some(v) = patch.limits {
-        s.limits = v;
-    }
-    // These are read only when the session starts (contracts.md §13).
-    if let Some(v) = patch.listen_port.filter(|v| *v != s.listen_port) {
-        s.listen_port = v;
-        restart.push("listenPort");
-    }
-    if let Some(v) = patch.dht.filter(|v| *v != s.dht) {
-        s.dht = v;
-        restart.push("dht");
-    }
-    if let Some(v) = patch.upnp.filter(|v| *v != s.upnp) {
-        s.upnp = v;
-        restart.push("upnp");
-    }
-    Ok(SettingsUpdate {
-        settings: s.clone(),
-        restart_required: restart,
-    })
+async fn update_settings(st: State<'_, AppState>, patch: SettingsPatch) -> Cmd<SettingsUpdate> {
+    Ok(st.engine.update_settings(patch).await?)
 }
 
 fn invalid(field: &'static str, reason: &str) -> UiError {
@@ -220,15 +163,13 @@ fn main() {
             app.manage(guard);
 
             let download_dir = app.path().download_dir()?.join("LocalTorrent");
-            let settings = Settings::with_download_dir(download_dir);
-            let cfg = EngineConfig::new(app.path().app_local_data_dir()?, settings.clone());
+            // Defaults only: saved settings in the engine's database take precedence (E6).
+            let defaults = Settings::with_download_dir(download_dir);
+            let cfg = EngineConfig::new(app.path().app_local_data_dir()?, defaults);
             let engine = tauri::async_runtime::block_on(Engine::start(cfg))
                 .map_err(|e| format!("engine failed to start: {e}"))?;
             tauri::async_runtime::spawn(forward_events(app.handle().clone(), engine.subscribe()));
-            app.manage(AppState {
-                engine,
-                settings: Mutex::new(settings),
-            });
+            app.manage(AppState { engine });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

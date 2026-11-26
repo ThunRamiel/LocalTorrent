@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod core;
+pub mod deepguard;
 pub mod storage;
 
 pub use core::{Engine, EventReceiver};

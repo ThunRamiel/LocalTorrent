@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, bail};
 use bitvec::vec::BitVec;
 use sha1w::{ISha1, Sha1};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     api::TorrentIdOrHash,
@@ -140,6 +140,12 @@ impl BitVFactory for FileBitVFactory {
             );
             return Ok(None);
         };
+        // An all-zero bitfield carries no information (e.g. a kill before the first flush), but
+        // trusting it would discard verified, fsynced data on disk. A full check recovers it.
+        if bits.iter().all(|b| *b == 0) {
+            debug!(?path, "empty bitfield, will do full check");
+            return Ok(None);
+        }
         let bv = BitVec::from_vec(bits.to_vec()).into_boxed_bitslice();
         Ok(Some(self.open(path, bv)))
     }

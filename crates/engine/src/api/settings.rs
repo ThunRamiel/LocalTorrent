@@ -58,3 +58,25 @@ impl Settings {
         }
     }
 }
+
+/// Partial update from the UI (`update_settings`, §5/§13). Unknown fields are rejected so a
+/// typo in the UI fails loudly instead of being ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub download_dir: Option<PathBuf>,
+    pub language: Option<Language>,
+    pub theme: Option<Theme>,
+    pub limits: Option<Limits>,
+    pub listen_port: Option<u16>,
+    pub dht: Option<bool>,
+    pub upnp: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsUpdate {
+    pub settings: Settings,
+    /// camelCase names of changed settings that apply only after a restart (§13).
+    pub restart_required: Vec<&'static str>,
+}
