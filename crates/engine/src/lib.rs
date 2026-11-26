@@ -2,7 +2,6 @@
 //! `docs/architecture/contracts.md`.
 
 pub mod api;
+pub mod core;
 
-// Linked before `core` uses it (E4) so Cargo.lock keeps the dependency versions
-// the Scheduler Spike was tested with (lock seeded from vendor/rqbit/Cargo.lock).
-use librqbit as _;
+pub use core::{Engine, EventReceiver};

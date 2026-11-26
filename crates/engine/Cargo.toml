@@ -11,6 +11,11 @@ serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 data-encoding = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+url = "2"
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

@@ -5,6 +5,7 @@ mod error;
 mod event;
 mod ids;
 mod settings;
+mod torrent;
 
 pub use error::{
     ALL_CODES, CoreError, EngineError, NetworkError, SecurityError, StorageError, UiError,
@@ -12,3 +13,4 @@ pub use error::{
 pub use event::{EngineEvent, EventKind, SessionRates, StatsEntry, TorrentState, TorrentSummary};
 pub use ids::{FileIndex, QuarantineId, TorrentId};
 pub use settings::{Language, Limits, Settings, Theme};
+pub use torrent::{AddOptions, AddSource, EngineConfig, FileEntry, PeerInfo, TorrentDetails};
