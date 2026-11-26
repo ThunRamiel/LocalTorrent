@@ -38,6 +38,8 @@ pub struct TorrentSummary {
 #[serde(rename_all = "camelCase")]
 pub struct StatsEntry {
     pub id: TorrentId,
+    /// Becomes known for a magnet once its metadata arrives.
+    pub total_bytes: u64,
     pub progress_bytes: u64,
     pub down_bps: u64,
     pub up_bps: u64,

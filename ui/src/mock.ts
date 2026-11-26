@@ -139,7 +139,7 @@ setInterval(() => {
   emit({
     type: "statsTick",
     full,
-    torrents: torrents.map(({ id, progressBytes, downBps, upBps, peers, etaSecs }) => ({ id, progressBytes, downBps, upBps, peers, etaSecs })),
+    torrents: torrents.map(({ id, totalBytes, progressBytes, downBps, upBps, peers, etaSecs }) => ({ id, totalBytes, progressBytes, downBps, upBps, peers, etaSecs })),
     session: {
       downBps: torrents.reduce((a, x) => a + x.downBps, 0),
       upBps: torrents.reduce((a, x) => a + x.upBps, 0),

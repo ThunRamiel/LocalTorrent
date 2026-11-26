@@ -61,7 +61,7 @@ describe("RemoveDialog", () => {
   it("does not delete files unless asked", async () => {
     const onRemove = vi.fn().mockResolvedValue(undefined);
     render(<RemoveDialog name="debian.iso" onRemove={onRemove} onClose={() => {}} />);
-    const box = screen.getByLabelText("Also delete downloaded files");
+    const box = screen.getByLabelText(/^Also delete downloaded files/);
     expect((box as HTMLInputElement).checked).toBe(false);
     await userEvent.click(screen.getByRole("button", { name: "Remove" }));
     expect(onRemove).toHaveBeenLastCalledWith(false);

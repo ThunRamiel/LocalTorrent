@@ -97,7 +97,7 @@
   "remove": {
     "title": "Remove torrent",
     "question": "Remove \"{{name}}\" from the list?",
-    "deleteFiles": "Also delete downloaded files",
+    "deleteFiles": "Also delete downloaded files (including existing files adopted via “use existing files”)",
     "confirm": "Remove"
   },
   "settings": {

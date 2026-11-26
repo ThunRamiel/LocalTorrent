@@ -97,7 +97,7 @@
   "remove": {
     "title": "Usuń torrent",
     "question": "Usunąć „{{name}}” z listy?",
-    "deleteFiles": "Usuń także pobrane pliki",
+    "deleteFiles": "Usuń także pobrane pliki (również istniejące pliki użyte przez „użyj istniejących plików”)",
     "confirm": "Usuń"
   },
   "settings": {

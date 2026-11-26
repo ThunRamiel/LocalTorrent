@@ -84,7 +84,7 @@ export function reducer(s: EngineState, a: Action): EngineState {
     case "event": {
       const ev = a.event;
       // The adapter emits resync (with seq 0) when it dropped events; it must never be filtered by seq.
-      if (ev.type === "resync") return s.seq === null ? s : reload(s);
+      if (ev.type === "resync") return reload(s);
       if (s.seq === null) return { ...s, pending: [...s.pending, ev] };
       if (ev.seq <= s.seq) return s;
       if (ev.seq !== s.seq + 1) return reload(s);
@@ -97,6 +97,11 @@ export function reducer(s: EngineState, a: Action): EngineState {
 export function useEngine() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [loadError, setLoadError] = useReducer((_: unknown, e: unknown) => e, null);
+  // A later successful snapshot clears an earlier load error banner.
+  const onSnapshot = (snapshot: Snapshot) => {
+    setLoadError(null);
+    dispatch({ type: "snapshot", snapshot });
+  };
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -104,7 +109,7 @@ export function useEngine() {
     onEngineEvent((event) => dispatch({ type: "event", event })).then((u) => {
       if (cancelled) return u();
       unlisten = u;
-      listTorrents().then((snapshot) => dispatch({ type: "snapshot", snapshot }), setLoadError);
+      listTorrents().then(onSnapshot, setLoadError);
     }, setLoadError);
     return () => {
       cancelled = true;
@@ -114,7 +119,7 @@ export function useEngine() {
 
   useEffect(() => {
     if (state.reloads === 0) return;
-    listTorrents().then((snapshot) => dispatch({ type: "snapshot", snapshot }), setLoadError);
+    listTorrents().then(onSnapshot, setLoadError);
   }, [state.reloads]);
 
   return { state, dispatch, loadError };

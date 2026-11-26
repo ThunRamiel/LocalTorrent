@@ -8,7 +8,7 @@ const t = (id: string): TorrentSummary => ({
 });
 const tick = (seq: number, progressBytes: number): EngineEvent => ({
   seq, type: "statsTick", full: false,
-  torrents: [{ id: "a", progressBytes, downBps: 1, upBps: 0, peers: 1, etaSecs: 5 }],
+  torrents: [{ id: "a", totalBytes: 100, progressBytes, downBps: 1, upBps: 0, peers: 1, etaSecs: 5 }],
   session: { downBps: 1, upBps: 0 },
 });
 const ev = (s: EngineState, event: EngineEvent) => reducer(s, { type: "event", event });
@@ -46,6 +46,15 @@ describe("event reducer", () => {
     const s = ev(loaded(), { seq: 11, type: "resync" });
     expect(s.seq).toBeNull();
     expect(s.reloads).toBe(1);
+  });
+
+  it("honours the adapter's resync (seq 0) even below the snapshot seq or while loading", () => {
+    expect(ev(loaded(10), { seq: 0, type: "resync" }).reloads).toBe(1);
+    // Events buffered before the resync are stale: the reload must not replay them.
+    const loading = ev(initialState, tick(3, 10));
+    const s = ev(loading, { seq: 0, type: "resync" });
+    expect(s.reloads).toBe(1);
+    expect(s.pending).toEqual([]);
   });
 
   it("ignores a stale snapshot from an overlapping reload", () => {

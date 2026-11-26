@@ -16,7 +16,8 @@ export interface Settings {
 }
 
 // mirrors contracts.md; reconcile with Rust in integration
-export type SettingsPatch = Partial<Settings>;
+// downloadDir is not changeable at runtime (the backend rejects unknown fields).
+export type SettingsPatch = Partial<Omit<Settings, "downloadDir">>;
 // mirrors contracts.md; reconcile with Rust in integration
 export interface SettingsUpdate {
   settings: Settings;
@@ -55,6 +56,8 @@ export interface TorrentSummary {
 
 export interface StatsEntry {
   id: string;
+  /** 0 until a magnet's metadata arrives. */
+  totalBytes: number;
   progressBytes: number;
   downBps: number;
   upBps: number;

@@ -49,8 +49,8 @@ docs/                architecture, decisions, reports
 | E1 | Contracts: engine API, events, errors, Tauri commands, torrent lifecycle, SQLite schema v1 | main → QA review | interfaces frozen (doc and type code) | done 2026-11-26 (doc frozen; type code moves to E2) |
 | E2 | Skeleton: workspace, Tauri, React, tracing, i18n, `check` script | main | app opens, `check` is green | done 2026-11-26 |
 | E3 | Engine hardening: fastresume off, propagate `on_piece_completed` errors, hash-fail event, panic/abort cleanup test | bittorrent-core → QA | patches listed in VENDOR.md, tests green | done 2026-11-26 (librqbit 68 passed; QA approved) |
-| E4 | Core: magnet and .torrent, pause, resume, remove, status stream, graceful shutdown | bittorrent-core → QA | integration tests download a local test torrent | |
-| E5 | UI v1: torrent list, add, details, peers, settings (parallel with E4) | ui-engineer → QA | **ALPHA**: real downloads from the UI | |
+| E4 | Core: magnet and .torrent, pause, resume, remove, status stream, graceful shutdown | bittorrent-core → QA | integration tests download a local test torrent | done 2026-11-26 (QA approved after fixes) |
+| E5 | UI v1: torrent list, add, details, peers, settings (parallel with E4) | ui-engineer → QA | **ALPHA**: real downloads from the UI | done 2026-11-26 (Debian netinst over the real network, SHA-256 OK) |
 | E6 | Persistence: SQLite, restore after restart, fsync before persisting have-bits, re-enable fastresume, disk full, path traversal | storage-engineer → QA | survives kill and restart without corruption | |
 | E7 | Transfer features: limits, queue, seeding ratio/time, file selection, ETA, interface binding | bittorrent-core and ui → QA | MVP feature-complete | |
 | E8 | DeepGuard: type ID, heuristics, archives with limits, Defender, YARA, quarantine, report view (parallel with E6/E7) | deepguard-security and ui → QA | EICAR detected and quarantined; no false "safe" claims | |

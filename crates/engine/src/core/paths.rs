@@ -117,7 +117,28 @@ impl Layout {
                     padding: f.padding,
                 })
             })
-            .collect::<Result<_, EngineError>>()?;
+            .collect::<Result<Vec<LayoutFile>, EngineError>>()?;
+        // NTFS is case-insensitive: `a.txt` and `A.txt` are one file, and `x` cannot be both
+        // a file and the folder of `x/y`.
+        let mut seen = HashSet::new();
+        let mut dirs = HashSet::new();
+        for f in files.iter().filter(|f| !f.padding) {
+            let rel = f.rel.to_lowercase();
+            let mut prefix = rel.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                dirs.insert(parent.to_string());
+                prefix = parent;
+            }
+            if !seen.insert(rel) {
+                return Err(invalid(format!(
+                    "{:?} appears twice (ignoring case)",
+                    f.rel
+                )));
+            }
+        }
+        if let Some(clash) = seen.intersection(&dirs).next() {
+            return Err(invalid(format!("{clash:?} is both a file and a folder")));
+        }
         Ok(Self {
             save_path: save_path.to_path_buf(),
             output_folder,
@@ -144,6 +165,27 @@ impl Layout {
             .collect();
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         dirs
+    }
+
+    /// First existing symlink or junction between `save_path` (exclusive) and `path` (inclusive).
+    /// Such a link could redirect writes or deletes outside `save_path`.
+    fn link_in(&self, path: &Path) -> Option<PathBuf> {
+        path.ancestors()
+            .take_while(|p| p.starts_with(&self.save_path) && *p != self.save_path)
+            .find(|p| p.symlink_metadata().is_ok_and(|m| is_link(&m)))
+            .map(Path::to_path_buf)
+    }
+
+    /// Rejects the layout if an existing link sits on any torrent path. Run before creating files.
+    pub fn check_links(&self) -> Result<(), EngineError> {
+        match self.disk_files().find_map(|f| self.link_in(f)) {
+            Some(l) => Err(StorageError::PathInvalid(format!(
+                "{} is a symbolic link or junction",
+                l.display()
+            ))
+            .into()),
+            None => Ok(()),
+        }
     }
 
     pub fn first_existing_file(&self) -> Option<&Path> {
@@ -179,23 +221,75 @@ impl Layout {
     pub fn delete_files(&self) -> Vec<PathBuf> {
         let failed = self
             .disk_files()
-            .filter(|f| match std::fs::remove_file(f) {
-                Ok(()) => false,
-                Err(e) => e.kind() != io::ErrorKind::NotFound,
+            .filter(|f| {
+                // Never delete through a link: the target may lie outside save_path.
+                if self.link_in(f).is_some() {
+                    return true;
+                }
+                match std::fs::remove_file(f) {
+                    Ok(()) => false,
+                    Err(e) => e.kind() != io::ErrorKind::NotFound,
+                }
             })
             .map(Path::to_path_buf)
             .collect();
-        for d in self.dirs() {
+        for d in self.dirs().iter().filter(|d| self.link_in(d).is_none()) {
             // Non-empty directories hold files that are not ours; keep them.
-            let _ = std::fs::remove_dir(&d);
+            let _ = std::fs::remove_dir(d);
         }
         failed
     }
 }
 
+/// Symlink, or any reparse point (junction, mount point) on Windows.
+fn is_link(m: &std::fs::Metadata) -> bool {
+    // On Windows std reports name-surrogate reparse points (symlinks, junctions) as symlinks, but
+    // not cloud placeholders (OneDrive), which must not be treated as an escape.
+    m.file_type().is_symlink()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A junction created after the add (inside save_path, pointing outside) must not let
+    /// `delete_files` or `check_links` reach the target.
+    #[cfg(windows)]
+    #[test]
+    fn links_block_add_and_delete() {
+        let root = std::env::temp_dir().join(format!("lt-junction-{}", std::process::id()));
+        let (save, outside) = (root.join("save"), root.join("outside"));
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.bin"), b"keep").unwrap();
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(save.join("t"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "mklink failed: {st:?}");
+        let file = save.join("t").join("a.bin");
+        let layout = Layout {
+            save_path: save.clone(),
+            output_folder: save.join("t"),
+            files: vec![LayoutFile {
+                rel: "a.bin".into(),
+                path: file.clone(),
+                len: 4,
+                padding: false,
+            }],
+        };
+        assert_eq!(
+            layout.check_links().unwrap_err().code(),
+            "storage.path_invalid"
+        );
+        assert_eq!(layout.delete_files(), vec![file]);
+        assert_eq!(std::fs::read(outside.join("a.bin")).unwrap(), b"keep");
+        assert!(save.join("t").exists(), "the junction itself is kept");
+        std::fs::remove_dir(save.join("t")).unwrap(); // removes the junction, not the target
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn rejects_unsafe_components() {

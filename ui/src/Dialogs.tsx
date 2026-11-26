@@ -243,7 +243,8 @@ export function SettingsDialog({
     );
 
   const portNum = Number(port);
-  const portValid = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+  // Same rule as the backend: 0 = any free port, otherwise 1024-65535.
+  const portValid = Number.isInteger(portNum) && (portNum === 0 || (portNum >= 1024 && portNum <= 65535));
 
   return (
     <Dialog title={t("settings/title")} onClose={onClose}>
@@ -275,7 +276,7 @@ export function SettingsDialog({
             <span>{t("settings/listenPort")}</span>
             <input
               type="number"
-              min={1}
+              min={0}
               max={65535}
               value={port}
               aria-invalid={!portValid || undefined}

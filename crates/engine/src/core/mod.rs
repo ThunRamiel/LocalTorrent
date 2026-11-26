@@ -52,8 +52,14 @@ struct Entry {
     opts: AddOptions,
     /// Clean magnet for (re)resolution; `None` for torrent files.
     magnet: Option<String>,
-    /// Known once the torrent file is parsed or the magnet resolved.
-    meta: Option<Meta>,
+    /// Known once the torrent file is parsed or the magnet resolved. `Arc` so an install can
+    /// use it across an await without taking it out of the entry.
+    meta: Option<Arc<Meta>>,
+    /// True once a librqbit add of this layout succeeded: the files on disk are ours.
+    /// `remove(delete_files)` deletes only then, and retries may overwrite them.
+    owns_files: bool,
+    /// A (re)install into librqbit is running; shown as `Checking` instead of a stale state.
+    installing: bool,
     /// The librqbit torrent; `None` while pending or after a core-detected failure.
     rq: Option<(usize, Arc<ManagedTorrent>)>,
     /// Running magnet resolution.
@@ -113,6 +119,12 @@ impl Engine {
     /// Starts one librqbit session on the current Tokio runtime.
     pub async fn start(cfg: EngineConfig) -> Result<Arc<Engine>, EngineError> {
         let s = &cfg.settings;
+        // The default folder is ours to create; the UI also sends it as an explicit save_path.
+        // A failure (e.g. Downloads redirected to an offline drive) must not stop the app:
+        // the add-time save_path check reports it to the user instead.
+        if let Err(e) = std::fs::create_dir_all(&s.download_dir) {
+            tracing::warn!(dir = %s.download_dir.display(), "cannot create download folder: {e}");
+        }
         let dht = s.dht.then(|| librqbit::DhtSessionConfig {
             persistence: Some(DhtPersistenceConfig {
                 config_filename: Some(cfg.data_dir.join("dht").join("dht.json")),
@@ -139,10 +151,22 @@ impl Engine {
             },
         )
         .await
-        // An OS error while starting the session comes from binding the listener or DHT sockets.
-        .map_err(|e| match map_err(&e) {
-            EngineError::Storage(_) => NetworkError::BindFailed(format!("{e:#}")).into(),
-            other => other,
+        .map_err(|e| {
+            let bind = e
+                .chain()
+                .filter_map(|c| c.downcast_ref::<io::Error>())
+                .any(|io| {
+                    matches!(
+                        io.kind(),
+                        io::ErrorKind::AddrInUse
+                            | io::ErrorKind::AddrNotAvailable
+                            | io::ErrorKind::PermissionDenied
+                    )
+                });
+            match bind {
+                true => NetworkError::BindFailed(format!("{e:#}")).into(),
+                false => map_err(&e),
+            }
         })?;
         let engine = Arc::new_cyclic(|me| Engine {
             me: me.clone(),
@@ -215,6 +239,8 @@ impl Engine {
                     opts,
                     magnet: Some(m.uri()),
                     meta: None,
+                    owns_files: false,
+                    installing: false,
                     rq: None,
                     task: None,
                     failure: None,
@@ -243,7 +269,9 @@ impl Engine {
                     paused: opts.paused,
                     opts,
                     magnet: None,
-                    meta: Some(Meta { bytes, layout }),
+                    meta: Some(Arc::new(Meta { bytes, layout })),
+                    owns_files: true,
+                    installing: false,
                     rq: Some(rq),
                     task: None,
                     failure: None,
@@ -265,16 +293,11 @@ impl Engine {
     }
 
     fn save_path(&self, opts: &AddOptions) -> Result<PathBuf, EngineError> {
-        let p = match &opts.save_path {
-            Some(p) => p.clone(),
-            None => {
-                let d = self.cfg.settings.download_dir.clone();
-                // The default folder is ours to create; a user-chosen one must already exist.
-                std::fs::create_dir_all(&d)
-                    .map_err(|e| EngineError::from(StorageError::from(&e)))?;
-                d
-            }
-        };
+        // A user-chosen folder must already exist; the default one is created by `start`.
+        let p = opts
+            .save_path
+            .clone()
+            .unwrap_or_else(|| self.cfg.settings.download_dir.clone());
         if !p.is_absolute() {
             return Err(invalid("savePath", "must be an absolute path"));
         }
@@ -309,6 +332,7 @@ impl Engine {
         opts: &AddOptions,
         overwrite: bool,
     ) -> Result<(usize, Arc<ManagedTorrent>), EngineError> {
+        layout.check_links()?;
         if !overwrite && let Some(p) = layout.first_existing_file() {
             return Err(StorageError::FileExists(p.to_path_buf()).into());
         }
@@ -401,8 +425,8 @@ impl Engine {
                 Ok((t, bytes, layout)) => {
                     e.name = t.display_name();
                     let files = layout.files.iter().map(|f| f.rel.clone()).collect();
-                    let (name, opts) = (e.name.clone(), e.opts.clone());
-                    e.meta = Some(Meta { bytes, layout });
+                    let name = e.name.clone();
+                    e.meta = Some(Arc::new(Meta { bytes, layout }));
                     self.emit(
                         &mut g,
                         EventKind::MetadataReady {
@@ -411,39 +435,41 @@ impl Engine {
                             files,
                         },
                     );
-                    Some(opts)
+                    true
                 }
                 Err((err, detail)) => {
                     e.failure = Some((err.code(), detail_or(detail, &err)));
                     self.refresh(&mut g, &id);
-                    None
+                    false
                 }
             }
         };
-        if let Some(opts) = prepared {
-            self.install(&id, &opts, opts.use_existing_files).await;
+        if prepared {
+            self.install(&id).await;
         }
     }
 
     /// Adds an entry's known metadata to librqbit and records the outcome. Holds `cmd` (caller).
-    async fn install(
-        &self,
-        id: &TorrentId,
-        opts: &AddOptions,
-        overwrite: bool,
-    ) -> Option<EngineError> {
-        // The layout lives in the entry; take it out for the await so `state` is not held.
-        let meta = lock(&self.state).torrents.get_mut(id)?.meta.take()?;
+    async fn install(&self, id: &TorrentId) -> Option<EngineError> {
+        let (meta, opts, overwrite) = {
+            let mut g = lock(&self.state);
+            let e = g.torrents.get_mut(id)?;
+            let meta = e.meta.clone()?;
+            e.installing = true;
+            e.failure = None;
+            let overwrite = install_overwrite(e.owns_files, &e.opts);
+            (meta, e.opts.clone(), overwrite)
+        };
         let res = self
-            .add_to_session(id, &meta.bytes, &meta.layout, opts, overwrite)
+            .add_to_session(id, &meta.bytes, &meta.layout, &opts, overwrite)
             .await;
         let mut g = lock(&self.state);
         let e = g.torrents.get_mut(id)?;
-        e.meta = Some(meta);
+        e.installing = false;
         let err = match res {
             Ok(rq) => {
                 e.rq = Some(rq);
-                e.failure = None;
+                e.owns_files = true;
                 None
             }
             Err(err) => {
@@ -513,11 +539,11 @@ impl Engine {
         enum Next {
             Nothing,
             Unpause(Arc<ManagedTorrent>),
-            Readd(usize),
+            Readd((usize, Arc<ManagedTorrent>)),
             Install,
             Resolve,
         }
-        let (next, opts) = {
+        let next = {
             let mut g = lock(&self.state);
             let e = g
                 .torrents
@@ -525,8 +551,13 @@ impl Engine {
                 .ok_or_else(|| EngineError::NotFound(id.clone()))?;
             e.paused = false;
             let next = match &e.rq {
-                Some((rq, h)) => match h.with_state(|s| s.name()) {
-                    "error" => Next::Readd(*rq),
+                Some((_, h)) => match h.with_state(|s| s.name()) {
+                    "error" => {
+                        // Cleared before `forget` so the sampler never reads the dead handle;
+                        // `installing` keeps the state at Checking meanwhile.
+                        e.installing = true;
+                        Next::Readd(e.rq.take().expect("matched Some"))
+                    }
                     "paused" | "initializing" => Next::Unpause(h.clone()),
                     _ => Next::Nothing,
                 },
@@ -544,23 +575,23 @@ impl Engine {
                 let task = self.spawn_resolve(id.clone(), e);
                 e.task = Some(task);
             }
-            (next, e.opts.clone())
+            next
         };
         let res = match next {
             Next::Nothing | Next::Resolve => Ok(()),
             Next::Unpause(h) => self.session.unpause(&h).await.map_err(|e| map_err(&e)),
-            Next::Readd(rq) => {
-                self.forget(rq).await?;
-                if let Some(e) = lock(&self.state).torrents.get_mut(id) {
-                    e.rq = None;
+            Next::Readd(rq) => match self.forget(rq.0).await {
+                Err(err) => {
+                    if let Some(e) = lock(&self.state).torrents.get_mut(id) {
+                        e.installing = false;
+                        e.rq = Some(rq);
+                    }
+                    Err(err)
                 }
-                // Our own earlier add created these files, so they are reused and re-checked.
-                self.install(id, &opts, true).await.map_or(Ok(()), Err)
-            }
-            Next::Install => self
-                .install(id, &opts, opts.use_existing_files)
-                .await
-                .map_or(Ok(()), Err),
+                // `owns_files` is set, so the files are reused (overwrite) and re-checked.
+                Ok(()) => self.install(id).await.map_or(Ok(()), Err),
+            },
+            Next::Install => self.install(id).await.map_or(Ok(()), Err),
         };
         self.refresh(&mut lock(&self.state), id);
         res
@@ -599,7 +630,11 @@ impl Engine {
             self.emit(&mut g, EventKind::TorrentRemoved { id: id.clone() });
             e
         };
-        let failed = match (delete_files, entry.and_then(|e| e.meta)) {
+        // Only files a successful add created (or adopted via use_existing_files) are ours.
+        let failed = match (
+            delete_files,
+            entry.filter(|e| e.owns_files).and_then(|e| e.meta),
+        ) {
             (true, Some(meta)) => meta.layout.delete_files(),
             _ => vec![],
         };
@@ -710,13 +745,14 @@ impl Engine {
                     && !e.paused
                     && let Some((_, h)) = &e.rq
                 {
-                    to_unpause.push(h.clone());
+                    to_unpause.push((id.clone(), h.clone()));
                 }
                 let s = summary(id, e, &obs);
                 rates.down_bps += s.down_bps;
                 rates.up_bps += s.up_bps;
                 let entry = StatsEntry {
                     id: id.clone(),
+                    total_bytes: s.total_bytes,
                     progress_bytes: s.progress_bytes,
                     down_bps: s.down_bps,
                     up_bps: s.up_bps,
@@ -748,7 +784,14 @@ impl Engine {
             && let Ok(_cmd) = self.cmd.try_lock()
             && !self.closed.load(Ordering::SeqCst)
         {
-            for h in to_unpause {
+            for (id, h) in to_unpause {
+                // A command may have run since the snapshot: only act if still wanted.
+                let still_wanted = lock(&self.state).torrents.get(&id).is_some_and(|e| {
+                    !e.paused && e.rq.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &h))
+                });
+                if !still_wanted {
+                    continue;
+                }
                 if let Err(e) = self.session.unpause(&h).await {
                     tracing::warn!(id = h.id(), "could not resume torrent: {e:#}");
                 }
@@ -802,6 +845,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn observe(e: &Entry) -> Observed {
     let Some((_, h)) = &e.rq else {
         let state = match (&e.failure, e.paused) {
+            // librqbit runs a full check right after the add that is in flight.
+            _ if e.installing => TorrentState::Checking { paused: e.paused },
             (Some((code, _)), _) => TorrentState::Error { code },
             (None, true) => TorrentState::Paused,
             (None, false) => TorrentState::FetchingMetadata,
@@ -867,5 +912,27 @@ fn summary(id: &TorrentId, e: &Entry, obs: &Observed) -> TorrentSummary {
         peers: live.map_or(0, |l| l.snapshot.peer_stats.live),
         eta_secs: (obs.state == TorrentState::Downloading && down_bps > 0)
             .then(|| remaining.div_ceil(down_bps)),
+    }
+}
+
+/// Overwrite policy for an install (§3): our own files from an earlier successful add are
+/// reused and re-checked; otherwise only an explicit `use_existing_files` allows it.
+fn install_overwrite(owns_files: bool, opts: &AddOptions) -> bool {
+    owns_files || opts.use_existing_files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_overwrites_only_own_or_adopted_files() {
+        let adopt = AddOptions {
+            use_existing_files: true,
+            ..Default::default()
+        };
+        assert!(!install_overwrite(false, &AddOptions::default()));
+        assert!(install_overwrite(true, &AddOptions::default()));
+        assert!(install_overwrite(false, &adopt));
     }
 }

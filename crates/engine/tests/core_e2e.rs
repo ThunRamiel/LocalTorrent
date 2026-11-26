@@ -298,6 +298,16 @@ async fn magnet_download_ignores_select_only() {
     assert_eq!(ready.1.len(), FILES.len());
     // `so=0` was ignored: every file is there.
     assert_same_files(&s.payload, &save.join("payload"));
+    // M2: stats ticks carry the magnet's size once metadata is known.
+    let total: u64 = FILES.iter().map(|(_, l)| *l as u64).sum();
+    let sized = |k: &EventKind| {
+        matches!(k, EventKind::StatsTick { torrents, .. }
+            if torrents.iter().any(|t| t.id == s.id && t.total_bytes == total))
+    };
+    if !seen.iter().any(|ev| sized(&ev.kind)) {
+        until(&mut rx, &mut seen, sized).await;
+    }
+    assert_eq!(e.list()[0].total_bytes, total);
     assert_seq_strictly_increasing(&seen);
     e.shutdown().await.unwrap();
 }
@@ -463,4 +473,177 @@ async fn existing_file_is_not_overwritten_and_nothing_is_left_behind() {
     let r = e.add(AddSource::TorrentFile(s.torrent), bad_index).await;
     assert_eq!(code(r), "input.invalid");
     e.shutdown().await.unwrap();
+}
+
+/// QA-1 / B1: a magnet whose install fails with `storage.file_exists` (the user already has a
+/// file at a torrent path) must never delete that file on `remove(delete_files)`. A retry after
+/// the user moved the file away must work (not stay stuck).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_magnet_install_never_deletes_user_files() {
+    let s = seeder().await;
+    let root = TempDir::with_prefix("lt-client").unwrap();
+    let save = root.path().join("out");
+    let user = save.join("payload").join("a.bin");
+    std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+    std::fs::write(&user, b"precious user data").unwrap();
+    let e = engine(root.path(), WAIT).await;
+    let mut rx = e.subscribe();
+    let mut seen = vec![];
+    let exists = TorrentState::Error {
+        code: "storage.file_exists",
+    };
+
+    let id = e
+        .add(
+            AddSource::Magnet(s.id.to_string()),
+            opts(&save, vec![s.addr]),
+        )
+        .await
+        .unwrap();
+    until(&mut rx, &mut seen, is_state(&id, exists.clone())).await;
+    e.remove(&id, true).await.unwrap();
+    assert_eq!(std::fs::read(&user).unwrap(), b"precious user data");
+
+    // Same failure again, then the user moves the file away and retries.
+    let id = e
+        .add(
+            AddSource::Magnet(s.id.to_string()),
+            opts(&save, vec![s.addr]),
+        )
+        .await
+        .unwrap();
+    until(&mut rx, &mut seen, is_state(&id, exists)).await;
+    std::fs::rename(&user, root.path().join("moved.bin")).unwrap();
+    e.resume(&id).await.unwrap();
+    until(&mut rx, &mut seen, is_state(&id, TorrentState::Seeding)).await;
+    assert_same_files(&s.payload, &save.join("payload"));
+    assert_seq_strictly_increasing(&seen);
+    e.shutdown().await.unwrap();
+}
+
+/// M1: the UI always sends the default folder as an explicit save_path; on a fresh install it
+/// does not exist yet. `Engine::start` creates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_default_download_dir_is_created_at_start() {
+    let root = TempDir::with_prefix("lt-client").unwrap();
+    let downloads = root.path().join("downloads");
+    assert!(!downloads.exists());
+    let e = engine(root.path(), WAIT).await;
+    assert!(downloads.is_dir());
+    let paused = AddOptions {
+        paused: true,
+        ..opts(&downloads, vec![])
+    };
+    let id = e
+        .add(
+            AddSource::Magnet("d016d558f3b9944505ae2a2ea87ec12749f3add9".into()),
+            paused,
+        )
+        .await
+        .unwrap();
+    assert_eq!(e.details(&id).unwrap().summary.state, TorrentState::Paused);
+    // A user-chosen folder still has to exist.
+    let r = e
+        .add(
+            AddSource::Magnet("0".repeat(40)),
+            opts(&root.path().join("missing"), vec![]),
+        )
+        .await;
+    assert_eq!(code(r), "input.invalid");
+    e.shutdown().await.unwrap();
+}
+
+/// QA-2 / m6: names that collide on a case-insensitive filesystem, or a file that is also
+/// another file's folder, are rejected before anything is created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn colliding_paths_are_rejected() {
+    let root = TempDir::with_prefix("lt-client").unwrap();
+    let save = root.path().join("out");
+    std::fs::create_dir_all(&save).unwrap();
+    let e = engine(root.path(), WAIT).await;
+    let cases = [
+        handmade_torrent("cc", &[(&["a.txt"], 1), (&["A.txt"], 1)]),
+        handmade_torrent("cc", &[(&["Dir", "f"], 1), (&["dir", "F"], 1)]),
+        handmade_torrent("cc", &[(&["x"], 1), (&["x", "y"], 1)]),
+        handmade_torrent("cc", &[(&["x", "y"], 1), (&["X"], 1)]),
+    ];
+    for t in cases {
+        let r = e.add(AddSource::TorrentFile(t), opts(&save, vec![])).await;
+        assert_eq!(code(r), "storage.path_invalid");
+    }
+    assert_eq!(std::fs::read_dir(&save).unwrap().count(), 0);
+    e.shutdown().await.unwrap();
+}
+
+/// QA-3 / m1: an existing junction inside save_path would redirect writes outside it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn junction_inside_save_path_is_rejected() {
+    let s = seeder().await;
+    let root = TempDir::with_prefix("lt-client").unwrap();
+    let save = root.path().join("out");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let st = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(save.join("payload"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "mklink failed: {st:?}");
+    let e = engine(root.path(), WAIT).await;
+    let r = e
+        .add(
+            AddSource::TorrentFile(s.torrent.clone()),
+            opts(&save, vec![s.addr]),
+        )
+        .await;
+    assert_eq!(code(r), "storage.path_invalid");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(e.list().is_empty());
+    e.shutdown().await.unwrap();
+}
+
+/// QA-4: a resolving magnet does not block other commands, and shutdown stays prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_magnet_does_not_block_commands_or_shutdown() {
+    let (peer, addr) = silent_peer().await;
+    let s = seeder().await;
+    let root = TempDir::with_prefix("lt-client").unwrap();
+    let save = root.path().join("out");
+    std::fs::create_dir_all(&save).unwrap();
+    let e = engine(root.path(), Duration::from_secs(600)).await;
+    let m = e
+        .add(
+            AddSource::Magnet("d016d558f3b9944505ae2a2ea87ec12749f3add9".into()),
+            opts(&save, vec![addr]),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let id = timeout(
+        Duration::from_secs(5),
+        e.add(
+            AddSource::TorrentFile(s.torrent.clone()),
+            opts(&save, vec![s.addr]),
+        ),
+    )
+    .await
+    .expect("add blocked by pending magnet")
+    .unwrap();
+    timeout(Duration::from_secs(5), e.pause(&id))
+        .await
+        .expect("pause blocked")
+        .unwrap();
+    assert_eq!(
+        e.details(&m).unwrap().summary.state,
+        TorrentState::FetchingMetadata
+    );
+    timeout(Duration::from_secs(10), e.shutdown())
+        .await
+        .expect("shutdown hung")
+        .unwrap();
+    e.shutdown().await.unwrap();
+    peer.abort();
 }
