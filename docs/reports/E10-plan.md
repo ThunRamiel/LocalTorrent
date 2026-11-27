@@ -119,3 +119,68 @@ Blokada (środowisko, nie produkt): budowanie binarki testu wymaga ponownego uru
 Sprzątanie: qBittorrent zamknięty przez `/api/v2/app/shutdown` (PID 20684 nie istnieje, żaden `qbittorrent.exe` nie działa, porty 16881/18080 wolne), `C:\ltt\interop` usunięty.
 
 Do następnego przebiegu: właściciel sprawdza w Nortonie historię/wstrzymane pliki dla `...\build\librqbit-*\out\build_script_build.exe` albo przebieg robimy, gdy nikt nie zmienia `vendor/` (wtedy build-skrypt nie startuje i binarka testu powstaje bez niego).
+
+## Interop z qBittorrentem: przebieg 2026-11-27 wieczór (po restarcie PC)
+
+Środowisko: qBittorrent 5.3.1, osobny profil `C:\ltt\interop\qb\profile` z ini przygotowanym przed pierwszym startem (tylko `127.0.0.1`, peer 16881, WebUI 127.0.0.1:18080 z lokalnym hasłem, DHT/LSD/PeX/UPnP OFF, `ResolvePeerCountries=false`, `Advanced\updateCheck=false`, AutoRun wyłączony). Log qB: brak pobrania geolokalizacji, nasłuch tylko na loopback. Build w `target/`. Nowe exe testów startowały z opóźnieniem ~25–30 s (wątek `Initialized`), poniżej progu 60 s, bez zawieszeń. Test: `cargo test -p engine --test e10_interop -- --ignored --nocapture interop_qbittorrent` (`LT_INTEROP_MODES=tcp,utp,enc,plain`, `LT_INTEROP_SKIP_K=1` do zawężenia). Dane: 3 pliki (64 MiB, 1 MiB+3 B, 17 B), kawałek 256 KiB; SHA-256 każdego pliku po stronie odbierającej.
+
+| Tryb qB | A: qB seeduje → my (.torrent) | B: my seedujemy → qB (.torrent + addPeers) | C: qB → my (magnet + lokalny tracker) | D: my → qB (magnet + tracker) |
+|---|---|---|---|---|
+| TCP (szyfrowanie „preferuj”) | PASS, SHA-256 ok, 1,1 s, tcp | PASS, SHA-256 ok, 4,0 s | PASS, SHA-256 ok, 1,8 s | PASS, SHA-256 ok, 2,4 s |
+| tylko uTP | **FAIL**: 0 partnerów przez 120 s | PASS, SHA-256 ok, 6,9 s, połączenie `utp` | **FAIL**: `core.metadata_timeout` | PASS, SHA-256 ok, 3,4 s, `utp` |
+| TCP, szyfrowanie wymagane | **FAIL** (oczekiwane) | **FAIL** (oczekiwane) | **FAIL** (oczekiwane) | FAIL (w tym przebiegu jeszcze z błędem testu, patrz niżej; nie powtórzony) |
+| TCP, szyfrowanie wyłączone | PASS, SHA-256 ok | PASS, SHA-256 ok, 2,7 s | PASS, SHA-256 ok, 1,1 s | PASS, SHA-256 ok, 1,3 s |
+
+K (TCP, qB seeduje z limitem 8 MiB/s, nasz proces zabity przy 50 %): **PASS**, zabity przy 34 340 864 B, restart wznowił od 36 700 160 B, dokończenie od qB, SHA-256 ok, `hash_failed=0`.
+
+Uwagi do przebiegów:
+- Wiersz TCP: A z pierwszego pełnego przebiegu (18:2x). W powtórce A miało błąd przygotowania po stronie qB (stary wpis tego samego info-hash po `delete` → 409 i `stalledDL`), to artefakt harnessu, nie produktu. B, C i D z powtórki po poprawkach harnessu.
+- Wiersz „tylko uTP”: A i C z obu przebiegów, B i D z powtórki.
+- Pierwszy pełny przebieg miał dwa błędy harnessu, poprawione w `e10_interop.rs`: (1) klient HTTP czekał, aż qB zamknie gniazdo (8 s na każde wywołanie WebUI), co zawyżało czasy B/D; (2) librqbit nasłuchujący na loopback ogłasza trackerowi port 4240 (`listen.rs` ~149), więc w D qB nie mógł się z nami połączyć; tracker testowy mapuje 4240 → 16900. Na produkt to nie wpływa, bo aplikacja nie nasłuchuje na loopback. `torrents/add` idzie teraz przez `curl.exe`, a odpowiedź 409 jest akceptowana, bo qB 5.3.1 czasem tak odpowiada na pierwsze dodanie, choć torrent dodaje.
+
+Błędy interop:
+1. **Wychodzące uTP do libtorrent nie działa (średni, nasza strona: vendored librqbit/uTP).** Repro: qB z `bittorrent_protocol=2` (tylko uTP), przebieg A albo C: silnik nie zestawia żadnego połączenia, 0 partnerów. Przychodzące uTP od qB działa (B i D, połączenie `utp`), uTP librqbit↔librqbit też działa (`e10_utp.rs`). Skutek: partnerzy dostępni tylko po uTP (część klientów za NAT/CGNAT) są dla nas nieosiągalni. Do zbadania przez `bittorrent-core` (handshake SYN/ST_STATE librqbit-utp vs libtorrent).
+2. **Brak szyfrowania MSE/PE (średni dla interop, potwierdzone).** Z qB ustawionym na „wymagaj szyfrowania” nie ma żadnej wymiany w żadnym kierunku. Z domyślnym „preferuj” i z wyłączonym wszystko działa. Część użytkowników i trackerów prywatnych wymaga szyfrowania.
+3. **`create_torrent` w librqbit dopisuje dodatkowy hash pustego kawałka, gdy rozmiar jest dokładną wielokrotnością długości kawałka (niski).** Warunek `remaining_piece_length > 0 && length > 0` po pełnym ostatnim kawałku (`create_torrent_file.rs` ~158). libtorrent odrzuca taki plik („not a valid torrent file”), librqbit go toleruje. Aplikacja nie tworzy torrentów, ale torrenty testowe o takich rozmiarach (np. `kill.rs`: 64 MiB / 64 KiB, `e10_kill_check.rs`: 256 MiB / 256 KiB) mają ten nadmiarowy hash. Repro: utworzyć torrent z pliku 512 MiB z kawałkiem 2 MiB, wynik ma 257 hashy zamiast 256.
+
+## Benchmark lokalny vs qBittorrent
+
+Uruchomione 2026-11-27, za zgodą właściciela. Harness: `crates/engine/tests/e10_bench_qb.rs` (`LT_QB_PID=<pid> cargo test --release -p engine --test e10_bench_qb -- --ignored --nocapture bench_vs_qbittorrent`).
+
+Metoda:
+- Seedery: sesje librqbit (vendored, TCP, `127.0.0.1`), jeden wspólny katalog danych. S1: 1 seeder bez limitu. S2: 4 seedery, każdy z limitem wysyłania 8 MiB/s (teoretyczny sufit 32 MiB/s).
+- Dane deterministyczne (xorshift, nieściśliwe): plik 536 870 911 B (512 MiB minus 1 B, bo przy równych 512 MiB librqbit tworzy torrent, który qB odrzuca, błąd 3 wyżej) oraz 2 000 plików, razem 209 489 598 B (50–150 KiB, 20 katalogów). Kawałek 2 MiB (domyślny librqbit).
+- LocalTorrent: silnik w buildzie release w osobnym procesie potomnym, ustawienia domyślne z choker'em, DHT/UPnP off, AV off. qBittorrent 5.3.1: domyślne ustawienia poza loopback/DHT off oraz `enable_multi_connections_from_same_ip=true`. Bez tej opcji libtorrent łączy się tylko z jednym seederem, bo wszystkie mają ten sam adres IP; w pierwszej próbie S2 qB zajęło to 65,9 s (7,8 MiB/s). Zapisane ustawienia qB: `max_connec=500`, `max_connec_per_torrent=100`, `max_uploads=20`, `max_uploads_per_torrent=4`, `queueing_enabled=false`, `bittorrent_protocol=1` (TCP, zostało po teście interop; seedery i tak mówią tylko TCP), `encryption=0`, `async_io_threads=10`, `hashing_threads=1`, `disk_cache=-1`, `disk_io_type=0`, `preallocate_all=false`.
+- Czas: od wywołania `add` do stanu „kompletny, zweryfikowany hashami” (u nas `Seeding`, w qB `progress==1` poza sprawdzaniem). Odpytywanie co 10 ms (u nas w procesie, qB przez WebUI). Za każdym razem świeży stan (nowe katalogi, w qB `delete` z plikami). Kolejność naprzemienna (LT, qB, qB, LT, …), 5 przebiegów na komórkę.
+- CPU: `TotalProcessorTime` z `Get-Process`. U nas cały proces potomny w chwili ukończenia, łącznie ze startem silnika. W qB różnica przed/po, łącznie z obsługą ~100 zapytań WebUI na sekundę z naszego odpytywania, więc CPU qB jest zawyżone.
+- Maszyna: AMD Ryzen 7 8700F (16 wątków), 32 GB RAM, dysk C:, Windows 11.
+
+| dane | scenariusz | klient | czas s (średnia ± sd) | min / max s | MiB/s (średnia ± sd) | CPU s (średnia ± sd) |
+|---|---|---|---|---|---|---|
+| 512 MiB | S1: 1 seeder bez limitu | LocalTorrent | 3,09 ± 0,02 | 3,06 / 3,12 | 165,7 ± 1,3 | 3,20 ± 0,15 |
+| 512 MiB | S1: 1 seeder bez limitu | qBittorrent | 5,00 ± 0,56 | 4,20 / 5,47 | 103,5 ± 12,3 | 2,82 ± 0,60 |
+| 512 MiB | S2: 4 × 8 MiB/s | LocalTorrent | 15,04 ± 0,01 | 15,04 / 15,06 | 34,0 ± 0,0 | 4,44 ± 0,46 |
+| 512 MiB | S2: 4 × 8 MiB/s | qBittorrent | 17,65 ± 0,44 | 17,18 / 18,35 | 29,0 ± 0,7 | 3,84 ± 0,49 |
+| 2 000 plików | S1: 1 seeder bez limitu | LocalTorrent | 3,51 ± 0,09 | 3,39 / 3,62 | 56,9 ± 1,5 | 2,12 ± 0,07 |
+| 2 000 plików | S1: 1 seeder bez limitu | qBittorrent | 5,83 ± 0,38 | 5,46 / 6,34 | 34,4 ± 2,2 | 2,83 ± 0,37 |
+| 2 000 plików | S2: 4 × 8 MiB/s | LocalTorrent | 5,94 ± 0,14 | 5,83 / 6,11 | 33,7 ± 0,8 | 2,74 ± 0,15 |
+| 2 000 plików | S2: 4 × 8 MiB/s | qBittorrent | 9,84 ± 0,46 | 9,06 / 10,31 | 20,3 ± 1,0 | 2,88 ± 0,11 |
+
+Interpretacja i ograniczenia:
+- Na loopback LocalTorrent kończy szybciej we wszystkich czterech komórkach. Część przewagi to stały narzut qB po `add`: w diagnostyce (`probe_qb_connect_delay`) qB był ~2 s w `checkingResumeData`, zanim połączył się z seederem. Przy małych danych waży to najwięcej (2 000 plików: 9,8 s vs 5,9 s w S2).
+- W S2 LocalTorrent osiąga ~34 MiB/s, czyli powyżej sumy limitów 32 MiB/s (burst kubełka tokenów w limiterze seederów). Wynik oznacza, że wyciągamy z czterech ograniczonych źródeł tyle, ile dają.
+- To nie jest pomiar Internetu: brak opóźnień, strat i różnorodnych partnerów, jeden komputer, seedery librqbit (nie libtorrent). Nie wolno z tego wnioskować o „szybszym od qBittorrenta” w prawdziwych rojach; do tego służy benchmark 2.
+- Liczby z jednego wieczoru, n = 5 na komórkę. Logi surowe były w scratchpadzie sesji (nie w repo).
+
+## Benchmark 2 (Internet, Debian netinst): plan, nie uruchomiony
+
+Warunki: VPN wyłączony (decyzja i obecność właściciela), legalny torrent Debiana, dane usuwane po każdym przebiegu. Uruchamia koordynator po zgodzie właściciela.
+
+1. Profil qB `C:\ltt\bench2\qb\profile` (osobny od interop): `Session\InterfaceAddress` puste (wszystkie interfejsy), `Session\Port=16881`, DHT ON, PeX ON, LSD OFF, UPnP OFF (nie ruszamy routera; zapisać, czy port jest dostępny z zewnątrz), `ResolvePeerCountries=false`, `Advanced\updateCheck=false`, WebUI 127.0.0.1:18080 z lokalnym hasłem, reszta domyślna.
+2. Torrent: aktualny `debian-*-amd64-netinst.iso.torrent` z `https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/` (nazwa pliku z indeksu katalogu; zapisać wersję i info-hash). Ten sam plik .torrent dla obu klientów.
+3. LocalTorrent: wariant harnessu (`bench_internet_debian`, `#[ignore]`, release) jak `real_network.rs`: `listen_port` 16882, DHT ON, UPnP OFF, AV off, katalog `C:\ltt\bench2\lt\<n>`; pomiar od `add` do `Seeding`, potem od razu `remove(delete_files=true)`.
+4. qBittorrent: `torrents/add` z plikiem .torrent, pomiar do `progress==1`, potem `torrents/delete` z `deleteFiles=true`.
+5. Kolejność LT, qB, LT, qB, LT, qB (3 × każdy), 2 min przerwy między przebiegami, ten sam stan sieci. Zapis: czas, średnia i szczytowa prędkość (próbki co 1 s), liczba partnerów, `hash_failed_pieces`, CPU.
+6. Po zakończeniu: zamknięcie qB przez API, usunięcie `C:\ltt\bench2`, sprawdzenie, że żaden proces nie seeduje. Raport w tym pliku: średnia ± sd i min/max. Zastrzeżenie: różne pory i stan roju, więc n = 3 to wskazówka, nie dowód.
+
+Sprzątanie po przebiegu 2026-11-27: qBittorrent zamknięty przez `/api/v2/app/shutdown` (PID 12140 nie istnieje, brak procesów `qbittorrent.exe`), `C:\ltt\interop` usunięty (łącznie z danymi benchmarku).

@@ -15,7 +15,7 @@ No cloud. No accounts. No telemetry. Just your downloads, verified and checked.
 ![React](https://img.shields.io/badge/React-19-61DAFB.svg?logo=react&logoColor=black)
 ![Status: pre-beta](https://img.shields.io/badge/status-pre--beta-orange.svg)
 
-[Features](#features) · [Screenshots](#screenshots) · [Getting started](#getting-started) · [Security](#deepguard-security-scanning) · [Docs](#documentation) · [🇵🇱 Po polsku](docs/user/pl/README.md)
+[Features](#features) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Getting started](#getting-started) · [Security](#deepguard-security-scanning) · [Docs](#documentation)
 
 <img src="assets/screenshots/list-light.png" alt="LocalTorrent main window" width="860">
 
@@ -62,6 +62,19 @@ Most torrent clients stop caring about a file once its hashes match. **A correct
 </table>
 
 <sub>Screenshots show demo data.</sub>
+
+## Benchmarks
+
+Local loopback benchmark against **qBittorrent 5.3.1**: same files, same local seeders, 5 alternating runs per cell. Times run from adding the torrent until it is complete and hash-verified; lower is better.
+
+| Data | Scenario | LocalTorrent | qBittorrent |
+|---|---|---|---|
+| 512 MiB file | 1 seeder, no limit | **3.09 s** (165.7 MiB/s) | 5.00 s (103.5 MiB/s) |
+| 512 MiB file | 4 seeders × 8 MiB/s | **15.04 s** (34.0 MiB/s) | 17.65 s (29.0 MiB/s) |
+| 2 000 small files | 1 seeder, no limit | **3.51 s** | 5.83 s |
+| 2 000 small files | 4 seeders × 8 MiB/s | **5.94 s** | 9.84 s |
+
+> **Caveat:** this is a local benchmark on one machine (no latency, no packet loss, librqbit seeders). It shows client overhead and how well each client pulls from capped peers, **not** internet speed in real swarms. Method, CPU figures and interoperability results: [docs/reports/benchmark-qbittorrent.md](docs/reports/benchmark-qbittorrent.md).
 
 ## DeepGuard security scanning
 

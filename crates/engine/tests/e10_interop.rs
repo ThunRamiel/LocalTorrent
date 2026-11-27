@@ -67,13 +67,36 @@ async fn http(method: &str, path: &str, ctype: Option<&str>, body: &[u8]) -> (u1
         req += &format!("Content-Type: {c}\r\n");
     }
     req += "\r\n";
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    let mut all = req.into_bytes();
+    all.extend_from_slice(body);
+    s.write_all(&all).await.unwrap();
+    // Read by Content-Length: qB keeps the socket open despite `Connection: close`, so
+    // read_to_end would wait for its idle timeout (~16 s per call).
     let mut out = vec![];
-    s.read_to_end(&mut out).await.unwrap();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = s.read(&mut buf).await.unwrap();
+        out.extend_from_slice(&buf[..n]);
+        if n == 0 {
+            break;
+        }
+        if let Some(h) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&out[..h]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            if len.is_some_and(|len| out.len() >= h + 4 + len) {
+                break;
+            }
+        }
+    }
     let text = String::from_utf8_lossy(&out).into_owned();
     let status = text.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0);
     let body = text.split_once("\r\n\r\n").map_or("", |x| x.1).to_owned();
+    if std::env::var("LT_HTTP_TRACE").is_ok() {
+        eprintln!("HTTP {method} {path} -> {status} ({} B)", body.len());
+    }
     (status, body)
 }
 
@@ -95,36 +118,56 @@ async fn qb_prefs(json: serde_json::Value) {
     assert_eq!(st, 200, "setPreferences: {b}");
 }
 
+/// Adds through curl.exe: with our raw client qB answered torrents/add with 409 (duplicate) for a
+/// first add once we stopped waiting for its idle close; curl's multipart is reliable.
 async fn qb_add(torrent: Option<&[u8]>, magnet: Option<&str>, save: &Path) {
-    let bnd = "----lte10boundary";
-    let mut body = vec![];
-    let mut field = |name: &str, val: &str| {
-        body.extend_from_slice(
-            format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n")
-                .as_bytes(),
-        );
-    };
-    field("savepath", save.to_str().unwrap());
-    field("paused", "false");
-    field("stopped", "false");
-    field("autoTMM", "false");
+    let mut args = vec![
+        "-s".to_string(),
+        "-w".into(),
+        "\n%{http_code}".into(),
+        "-F".into(),
+        format!("savepath={}", save.display()),
+        "-F".into(),
+        "paused=false".into(),
+        "-F".into(),
+        "stopped=false".into(),
+        "-F".into(),
+        "autoTMM=false".into(),
+    ];
+    let tfile = save.join("..").join(format!(
+        "add-{}.torrent",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     if let Some(m) = magnet {
-        field("urls", m);
+        args.extend(["--form-string".into(), format!("urls={m}")]);
     }
     if let Some(t) = torrent {
-        body.extend_from_slice(
-            format!(
-                "--{bnd}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend_from_slice(t);
-        body.extend_from_slice(b"\r\n");
+        std::fs::create_dir_all(tfile.parent().unwrap()).unwrap();
+        std::fs::write(&tfile, t).unwrap();
+        args.extend(["-F".into(), format!("torrents=@{}", tfile.display())]);
     }
-    body.extend_from_slice(format!("--{bnd}--\r\n").as_bytes());
-    let ct = format!("multipart/form-data; boundary={bnd}");
-    let (st, b) = http("POST", "/api/v2/torrents/add", Some(&ct), &body).await;
-    assert!(st == 200 && !b.contains("Fails"), "torrents/add: {st} {b}");
+    args.push(format!("http://{QB_API}/api/v2/torrents/add"));
+    let out = std::process::Command::new("curl.exe")
+        .args(&args)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&tfile);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (b, st) = text.rsplit_once('\n').unwrap_or(("", &text));
+    // qB 5.3.1 sometimes answers 409 (duplicate) to the first add of a torrent right after a
+    // setPreferences or delete, while it does add it (its log: "Added new torrent", then
+    // "duplicate"). Accept 409; callers wait for the torrent to show up.
+    if st.trim() == "409" {
+        eprintln!("qB torrents/add answered 409 (accepted, see comment)");
+    } else {
+        assert!(
+            st.trim() == "200" && !b.contains("Fails"),
+            "torrents/add: {st} {b}"
+        );
+    }
 }
 
 async fn qb_info(hash: &str) -> serde_json::Value {
@@ -213,6 +256,9 @@ async fn tracker() -> Swarm {
                         _ => {}
                     }
                 }
+                // librqbit announces port 4240 when it listens on loopback (listen.rs ~149:
+                // no announce port for loopback); map it to our real port so qB can connect.
+                let port = if port == 4240 { OUR_PORT } else { port };
                 let me = SocketAddr::new(from.ip(), port);
                 let mut peers = vec![];
                 {
@@ -467,11 +513,21 @@ async fn we_seed(
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+    let mut max_peers = 0;
+    let (mut first_seed, mut first_byte) = (None, None);
     let r = loop {
-        for pi in e.peers(&id).unwrap_or_default() {
+        let ps = e.peers(&id).unwrap_or_default();
+        max_peers = max_peers.max(ps.len()).max(summary(e, &id).peers as usize);
+        for pi in ps {
             kinds.insert(pi.connection.unwrap_or_default());
         }
         let i = qb_info(&p.hash).await;
+        if first_seed.is_none() && i["num_seeds"].as_u64().unwrap_or(0) > 0 {
+            first_seed = Some(t.elapsed().as_secs_f32());
+        }
+        if first_byte.is_none() && i["progress"].as_f64().unwrap_or(0.0) > 0.0 {
+            first_byte = Some(t.elapsed().as_secs_f32());
+        }
         if qb_done(&i) {
             break Ok(());
         }
@@ -487,10 +543,11 @@ async fn we_seed(
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
     let secs = t.elapsed().as_secs_f32();
+    let up = e.details(&id).map(|d| d.uploaded_bytes).unwrap_or(0);
     e.remove(&id, false).await.unwrap();
     let verdict = r.and_then(|_| check_sha(&qdir, &p));
     format!(
-        "{} {secs:.1}s our_conn={kinds:?}{}",
+        "{} {secs:.1}s our_conn={kinds:?} max_peers_seen={max_peers} our_uploaded={up}B qb_first_seed_s={first_seed:?} qb_first_byte_s={first_byte:?}{}",
         if verdict.is_ok() {
             "PASS sha256=ok"
         } else {
@@ -642,11 +699,15 @@ async fn interop_qbittorrent() {
     std::fs::create_dir_all(&dl).unwrap();
     let e = our_engine(&data, &dl, OUR_PORT, vec![]).await;
     let mut lines = vec![];
-    // (label, qB bittorrent_protocol: 1 = TCP, 2 = uTP; encryption: 0 = prefer, 1 = require)
-    for (mi, (mode, proto, enc)) in [("tcp", 1, 0), ("utp", 2, 0), ("enc", 1, 1)]
+    // (label, qB bittorrent_protocol: 1 = TCP, 2 = uTP; encryption: 0 = prefer, 1 = require, 2 = off)
+    for (mi, (mode, proto, enc)) in [("tcp", 1, 0), ("utp", 2, 0), ("enc", 1, 1), ("plain", 1, 2)]
         .into_iter()
         .enumerate()
     {
+        // LT_INTEROP_MODES=tcp,utp limits the matrix (and LT_INTEROP_SKIP_K=1 skips the kill run).
+        if std::env::var("LT_INTEROP_MODES").is_ok_and(|m| !m.split(',').any(|x| x == mode)) {
+            continue;
+        }
         qb_prefs(serde_json::json!({"bittorrent_protocol": proto, "encryption": enc})).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let within = Duration::from_secs(if mode == "enc" { 60 } else { 120 });
@@ -676,9 +737,11 @@ async fn interop_qbittorrent() {
     }
     e.shutdown().await.unwrap();
     qb_prefs(serde_json::json!({"bittorrent_protocol": 1, "encryption": 0})).await;
-    let l = format!("tcp K kill@50%+restart: {}", kill_run(200).await);
-    println!("E10_INTEROP {l}");
-    lines.push(l);
+    if std::env::var("LT_INTEROP_SKIP_K").is_err() {
+        let l = format!("tcp K kill@50%+restart: {}", kill_run(200).await);
+        println!("E10_INTEROP {l}");
+        lines.push(l);
+    }
     println!("E10_INTEROP summary:\n{}", lines.join("\n"));
     let failed: Vec<_> = lines.iter().filter(|l| !l.contains("PASS")).collect();
     assert!(failed.is_empty(), "failed runs: {failed:#?}");
