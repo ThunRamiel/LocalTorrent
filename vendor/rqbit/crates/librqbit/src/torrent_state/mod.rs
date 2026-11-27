@@ -120,6 +120,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_limit: Option<usize>,
     /// None means [`crate::scheduler::DefaultScheduler`].
     pub scheduler: Option<Arc<dyn crate::scheduler::PieceScheduler>>,
+    pub peer_wire: crate::choker::PeerWireOptions,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }

@@ -361,6 +361,17 @@ impl PieceTracker {
         count
     }
 
+    /// LocalTorrent E9: give one piece back to the queue if `peer` owns it (BEP 6 reject).
+    pub fn release_piece_if_owned_by(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
+        if self.inflight.get(&piece).is_some_and(|i| i.peer == peer) {
+            self.inflight.remove(&piece);
+            self.chunks.mark_piece_broken_if_not_have(piece);
+            true
+        } else {
+            false
+        }
+    }
+
     // === QUERIES ===
 
     /// Get the inflight info for a piece, if it's currently being downloaded.

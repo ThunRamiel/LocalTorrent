@@ -57,8 +57,8 @@ docs/                architecture, decisions, reports
 | E7 | Transfer features: limits, queue, seeding ratio/time, file selection, ETA, interface binding, uTP enabled (interop-tested) | bittorrent-core and ui → QA | MVP feature-complete | done 2026-11-27 (core 5cca65d; UI v2 + Tauri wiring; open: weak_host_send warning, uTP-only test, native folder picker) |
 | E8 | DeepGuard: type ID, heuristics, archives with limits, antivirus via AMSI (Defender fallback), YARA, quarantine, report view (parallel with E6/E7) | deepguard-security and ui → QA | EICAR detected and quarantined; no false "safe" claims | done 2026-11-27 (QA APPROVE WITH CHANGES: M1–M3, m1–m5 fixed with tests; AMSI verified with Norton; open: cancellable scans, real-AV end-to-end in E10) |
 | E9 | Protocol parity (replaces Smart Transfer, owner decision 2026-11-26): choker (tit-for-tat, optimistic unchoke; starting point upstream PR #737), BEP 6 Fast Extension (evaluate PR #743, defer if too invasive), before/after benchmark vs qBittorrent | bittorrent-core → QA | each feature enabled only on a measured gain or a protocol-correctness need; algorithms from specs/BSD/Apache sources, no GPL code | |
-| E10 | QA campaign: interop, corrupted pieces, kill tests, disk full, 24 h run | qa-engineer → agents fix | **BETA** | |
-| E11 | Release: Windows installer, GitHub auto-update, user docs | main | installable build | |
+| E10 | QA campaign: interop, corrupted pieces, kill tests, disk full, 24 h run. Before it (bittorrent-core + ui, after E9): P2P-blocked detection: no tracker/DHT/peer success for ~2–3 min → notice `network.p2p_blocked` + status bar, text: likely a VPN without P2P support, switch to a P2P server or disable VPN (IP becomes visible) — owner report 2026-11-27 | qa-engineer → agents fix | **BETA** | |
+| E11 | Release: Windows installer, GitHub auto-update, user docs (incl. "No peers / magnet stuck on metadata": VPN without P2P; kill-switch tip: pick a P2P VPN server) | main | installable build | |
 
 ### R1: download-speed R&D (after E11; nothing from this list is implemented before then)
 
