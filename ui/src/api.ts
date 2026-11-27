@@ -240,6 +240,8 @@ export interface NetworkStatus {
   boundAddress: string | null;
   /** false = the bound interface is down and nothing transfers (fail closed). */
   online: boolean;
+  /** BitTorrent traffic works: false = no tracker, DHT node or peer answered (network.p2p_blocked); null = not known yet or offline. */
+  p2pReachable: boolean | null;
 }
 
 export const EVENT_CHANNEL = "engine://event";

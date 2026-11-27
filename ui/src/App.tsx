@@ -93,9 +93,9 @@ export function App() {
     if (lastNotice?.code.startsWith("network.")) api.networkStatus().then(setNet, () => {});
   }, [lastNotice?.key, lastNotice?.code]);
 
-  // "interface back" hides itself after 8 s.
+  // "interface back" and "BitTorrent works again" hide themselves after 8 s.
   useEffect(() => {
-    const up = state.notices.filter((n) => n.code === "network.interface_up");
+    const up = state.notices.filter((n) => n.code === "network.interface_up" || n.code === "network.p2p_ok");
     const timers = up.map((n) => setTimeout(() => dispatch({ type: "dismissNotice", key: n.key }), 8000));
     return () => timers.forEach(clearTimeout);
   }, [state.notices, dispatch]);
@@ -314,7 +314,7 @@ export function App() {
         key={`n${n.key}`}
         level={n.level === "error" ? "err" : n.level === "info" ? "info" : "warn"}
         icon={isNet ? "i-net" : "i-alert"}
-        actions={isNet && n.code !== "network.interface_up" ? netBtn : undefined}
+        actions={isNet && n.code !== "network.interface_up" && n.code !== "network.p2p_ok" ? netBtn : undefined}
         onDismiss={down ? undefined : () => dispatch({ type: "dismissNotice", key: n.key })}
       >
         <b>{noticeText(i18n, n)}</b>
@@ -541,6 +541,12 @@ export function App() {
             ) : (
               <b className="bad">{t("status/down", { name: bound })}</b>
             )}
+          </button>
+        )}
+        {net?.p2pReachable === false && (
+          <button className="it warn" onClick={() => (setView("settings"), setSection("network"))}>
+            <Icon name="i-alert" sm />
+            <b>{t("status/p2pBlocked")}</b>
           </button>
         )}
         <span className="sep" />

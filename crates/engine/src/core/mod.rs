@@ -260,6 +260,54 @@ impl State {
     }
 }
 
+/// P2P-blocked detection state (§12.1).
+#[derive(Default)]
+struct P2pWatch {
+    window: Option<P2pWindow>,
+    /// `NetworkStatus::p2p_reachable`.
+    reachable: Option<bool>,
+    /// `network.p2p_blocked` was sent and no `network.p2p_ok` followed yet.
+    warned: bool,
+    /// (session, trackers_ok, connects_ok) at the last tick with nothing active: a new window
+    /// counts from there, so a success between that tick and its first one is not lost. Another
+    /// session (or none seen yet) means from 0.
+    idle: (usize, u64, u64),
+}
+
+/// One watch window: from the moment a torrent became active (start or resume) on one session.
+struct P2pWindow {
+    since: Instant,
+    /// `Arc::as_ptr` of the session the counters belong to (a new session restarts them at 0).
+    session: usize,
+    trackers_ok: u64,
+    connects_ok: u64,
+    /// Something answered in this window; nothing more to check until the window restarts.
+    proven: bool,
+}
+
+/// Cumulative per-session counters: tracker announces answered, outgoing TCP/uTP connects made.
+fn p2p_counters(s: &Session) -> (u64, u64) {
+    let c = s.stats_snapshot().connections;
+    let connects = [c.tcp, c.utp, c.socks]
+        .iter()
+        .map(|f| f.v4.successes + f.v6.successes)
+        .sum();
+    (s.tracker_announces_ok(), connects)
+}
+
+/// A DHT node answered one of our queries in the last 15 minutes (BEP 5 "good" node). Nodes
+/// loaded from `dht.json` start unknown, so a stale routing table does not count.
+fn dht_answered(s: &Session) -> bool {
+    let now = Instant::now();
+    s.get_dht().is_some_and(|d| {
+        d.with_routing_tables(|v4, v6| {
+            v4.iter()
+                .chain(v6.iter())
+                .any(|n| matches!(n.status(now), librqbit::dht::NodeStatus::Good))
+        })
+    })
+}
+
 pub struct Engine {
     me: Weak<Engine>,
     /// `None` after shutdown: dropping it drops librqbit's torrents and their bitfields.
@@ -283,6 +331,8 @@ pub struct Engine {
     bound_ip: Mutex<Option<IpAddr>>,
     /// Bounds concurrent DeepGuard scans (`security::SCAN_SLOTS`).
     scan_slots: Arc<tokio::sync::Semaphore>,
+    /// P2P-blocked detection (§12.1).
+    p2p: Mutex<P2pWatch>,
 }
 
 /// Maps a librqbit error to our catalog by finding the OS error in the chain (§7).
@@ -381,6 +431,7 @@ impl Engine {
             bind_interface,
             bound_ip: Mutex::new(bound_ip),
             scan_slots: Arc::new(tokio::sync::Semaphore::new(security::SCAN_SLOTS)),
+            p2p: Mutex::default(),
         });
         // Before any torrent is back in librqbit, which would reopen the files.
         engine.reconcile_quarantine().await;
@@ -1311,6 +1362,7 @@ impl Engine {
             bind_interface: self.bind_interface.clone(),
             bound_address: lock(&self.bound_ip).map(|ip| ip.to_string()),
             online: lock(&self.session).is_some(),
+            p2p_reachable: lock(&self.p2p).reachable,
         }
     }
 
@@ -1462,6 +1514,7 @@ impl Engine {
             for id in &ids {
                 self.note_completion(&mut g, id);
             }
+            self.watch_p2p(&mut g);
             if n.is_multiple_of(TRANSFER_FLUSH_EVERY) {
                 for id in &ids {
                     self.flush_transfer(&mut g, id);
@@ -1494,6 +1547,92 @@ impl Engine {
         {
             self.enforce().await;
         }
+    }
+
+    /// P2P-blocked detection (§12.1), once per sampler tick. A window opens when some torrent is
+    /// active (fetching metadata, downloading or seeding) on a live session. A tracker answer, an
+    /// outgoing peer connect, a live peer (in or out) or a DHT node answering proves the network
+    /// works. Nothing of that for `p2p_blocked_after` sends `network.p2p_blocked` once; the next
+    /// success sends `network.p2p_ok`. Offline (kill switch) and all-paused close the window.
+    fn watch_p2p(&self, g: &mut State) {
+        let session = lock(&self.session).clone();
+        let mut w = lock(&self.p2p);
+        let Some(session) = session else {
+            // Offline: `network.interface_down` already tells the user.
+            w.window = None;
+            w.reachable = None;
+            return;
+        };
+        let active = g.torrents.values().any(|e| {
+            matches!(
+                e.last_state,
+                TorrentState::FetchingMetadata | TorrentState::Downloading | TorrentState::Seeding
+            )
+        });
+        let key = Arc::as_ptr(&session) as usize;
+        let (trackers_ok, connects_ok) = p2p_counters(&session);
+        if !active {
+            w.window = None;
+            w.idle = (key, trackers_ok, connects_ok);
+            return;
+        }
+        let base = match w.idle {
+            (k, t, c) if k == key => (t, c),
+            _ => (0, 0),
+        };
+        let win = match &mut w.window {
+            Some(win) if win.session == key => win,
+            slot => slot.insert(P2pWindow {
+                since: Instant::now(),
+                session: key,
+                trackers_ok: base.0,
+                connects_ok: base.1,
+                proven: false,
+            }),
+        };
+        if win.proven {
+            return;
+        }
+        let ok = trackers_ok > win.trackers_ok
+            || connects_ok > win.connects_ok
+            || session.stats_snapshot().peers.live > 0
+            || dht_answered(&session);
+        let blocked = !ok && win.since.elapsed() >= self.cfg.p2p_blocked_after;
+        win.proven = ok;
+        let (level, code, params) = if ok {
+            w.reachable = Some(true);
+            if !std::mem::take(&mut w.warned) {
+                return;
+            }
+            ("info", "network.p2p_ok", Params::new())
+        } else if blocked && w.reachable != Some(false) {
+            w.reachable = Some(false);
+            if std::mem::replace(&mut w.warned, true) {
+                return;
+            }
+            let secs = self.cfg.p2p_blocked_after.as_secs().to_string();
+            let mut p = Params::from([("seconds", secs)]);
+            p.insert("bound", self.bind_interface.is_some().to_string());
+            if let Some(name) = &self.bind_interface {
+                p.insert("interface", name.clone());
+            }
+            tracing::warn!(
+                ?p,
+                "no tracker, DHT or peer answered; the network blocks BitTorrent"
+            );
+            ("warn", "network.p2p_blocked", p)
+        } else {
+            return;
+        };
+        drop(w);
+        self.emit(
+            g,
+            EventKind::Notice {
+                level,
+                code,
+                params,
+            },
+        );
     }
 
     /// Seeding goals, queue slots and desired-state reconciliation (§4, §13). Caller holds `cmd`.

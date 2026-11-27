@@ -167,7 +167,7 @@ All events go on one channel, `engine://event`, as a tagged payload `{ "seq": u6
 | `scanStarted` | `id` | E8: a scan was queued (it may wait for a slot) |
 | `scanFinished` | `id, verdict, partial` | E8: after the report is stored and any quarantine is done (`partial`, §9) |
 | `quarantined` | `id, quarantineId, file` | E8: one per moved file, before `scanFinished` |
-| `notice` | `level, code, params` | for example a failed background write (params from the error, e.g. `path`), bound interface down or up (`interface`). `params` is a string map, possibly empty |
+| `notice` | `level, code, params` | for example a failed background write (params from the error, e.g. `path`), bound interface down or up (`interface`), the network blocking BitTorrent (§12.1). `level` is `info`, `warn` or `error`. `params` is a string map, possibly empty |
 
 Rules:
 - librqbit has no public event stream; its broadcasts are internal. `core` therefore runs a 1 s sampler over the engine's list and stats, diffs against the previous sample, and emits these events. Transitions caused by our own commands are emitted right away.
@@ -206,6 +206,8 @@ Code catalog v1, which lives in `engine::api::codes` from E2:
 | `network.bind_failed`, `network.bind_not_supported`, `network.interface_down` | |
 | `security.antivirus_unavailable`, `security.antivirus_error`, `security.scan_failed` | E8 (renamed from `security.defender_*`: the layer uses any AMSI antivirus) |
 | `network.interface_up` | notice only (`NOTICE_CODES`), never an error: the bound interface is back (params: `interface`) |
+| `network.p2p_blocked` | notice only, level `warn` (§12.1): no tracker, DHT node or peer answered for 150 s while a torrent was active (params: `seconds`, `bound` = `true`/`false`, `interface` when bound) |
+| `network.p2p_ok` | notice only, level `info`: something answered after `network.p2p_blocked`; the UI drops the blocked banner (params: none) |
 | `internal` | a bug, logged at error level with context |
 
 ## 8. Core ↔ Storage (data integrity)
@@ -407,6 +409,21 @@ Verified facts:
 - If an interface is configured and binding is not supported or fails, no torrent starts; we emit `network.bind_not_supported` or `network.bind_failed`.
 - A watchdog pauses everything when the interface goes down or its address changes, and emits `network.interface_down`.
 - Torrents resume automatically when the interface returns, if the user enabled that.
+
+### 12.1 P2P-blocked detection (E10 prep)
+
+Some VPNs drop BitTorrent traffic silently (owner report 2026-11-27: outbound TCP 6881/6969/51413 fail, 80/443 work). Magnets then sit in FetchingMetadata with 0 peers and no error.
+
+Core checks once per sampler tick (`Engine::watch_p2p`):
+- A **window** opens when at least one torrent is FetchingMetadata, Downloading or Seeding on a live session. It closes when none is (all paused, queued, completed or failed) or the session is gone (kill switch offline: `network.interface_down` covers that, and `p2pReachable` becomes `null`). A new session (interface address changed) opens a new window. So start and resume restart the timer.
+- **Success** in a window, any one of: a tracker announce got a response since the window opened (HTTP 2xx or a UDP announce reply; vendor patch 21 `Session::tracker_announces_ok`), an outgoing TCP/uTP peer connect succeeded since then (`Session::stats_snapshot().connections`), a peer is live in either direction (`peers.live`, i.e. handshake done), or a DHT node is BEP 5 "good" (answered our query in the last 15 min; nodes loaded from `dht.json` start unknown, so a stale table does not count).
+- **Blocked**: no success for `EngineConfig::p2p_blocked_after` (150 s) in the window. Then `network_status.p2pReachable = false` and notice `network.p2p_blocked` (warn) is sent once; pausing and resuming while still blocked does not repeat it. The first later success sets `p2pReachable = true` and sends `network.p2p_ok` (info).
+- With DHT turned off only trackers and peers count.
+
+Known limits:
+- A tracker reachable on 80/443 counts as success even when peers are unreachable, so a VPN that blocks only peer ports but lets an HTTPS tracker through is not detected (by design: a tracker answer is not proof of blocking).
+- A healthy network with DHT off and a trackerless torrent without peers looks blocked (false positive).
+- Once a window has a success, blocking that starts later in the same window (VPN switched on mid-session) is not detected until the next pause/resume or restart.
 
 ## 13. Settings v1
 

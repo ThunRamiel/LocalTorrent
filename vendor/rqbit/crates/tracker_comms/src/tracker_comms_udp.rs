@@ -2,7 +2,10 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::CStr,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -245,6 +248,8 @@ struct ClientLocked {
 struct ClientShared {
     sock: UdpSocket,
     locked: RwLock<ClientLocked>,
+    // LocalTorrent: tracker announces (UDP or HTTP) that got a response, for P2P-blocked detection.
+    announce_ok: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -285,6 +290,7 @@ impl UdpTrackerClient {
             state: Arc::new(ClientShared {
                 sock,
                 locked: RwLock::new(Default::default()),
+                announce_ok: AtomicU64::new(0),
             }),
         };
 
@@ -299,6 +305,15 @@ impl UdpTrackerClient {
     /// The local address of the shared UDP tracker socket.
     pub fn local_addr(&self) -> SocketAddr {
         self.state.sock.bind_addr()
+    }
+
+    /// LocalTorrent: announces of this session (UDP or HTTP) that got a tracker response.
+    pub fn announce_ok_count(&self) -> u64 {
+        self.state.announce_ok.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_announce_ok(&self) {
+        self.state.announce_ok.fetch_add(1, Ordering::Relaxed);
     }
 
     async fn run(self) -> anyhow::Result<()> {
@@ -418,7 +433,10 @@ impl UdpTrackerClient {
         let request = Request::Announce(connection_id, fields);
         let response = self.request(tracker, request).await?;
         match response {
-            Response::Announce(r) => Ok(r),
+            Response::Announce(r) => {
+                self.note_announce_ok();
+                Ok(r)
+            }
             other => bail!("unexpected response {other:?}, expected announce"),
         }
     }

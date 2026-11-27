@@ -289,6 +289,11 @@ pub(crate) struct LivePeerState {
     // canceled chunk, so a peer is not disconnected for racing our cancel messages.
     late_cancelled_request_tolerance: u32,
 
+    // LocalTorrent E9: the peer choked us and we forgot our requests (respect_peer_choke).
+    // Set under the same lock as the forget, so a request racing the choke is refused
+    // instead of being added (and left owed forever) after it. Cleared on Unchoke.
+    pub choked_us: bool,
+
     request_slots_changed: Arc<Notify>,
 
     // The main channel to send requests to peer.
@@ -314,6 +319,7 @@ impl LivePeerState {
             seeder: false,
             inflight_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
+            choked_us: false,
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
@@ -332,8 +338,12 @@ impl LivePeerState {
         self.inflight_requests.len()
     }
 
-    pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
-        self.inflight_requests.insert(chunk)
+    /// None: refused, the peer choked us (see `choked_us`). Some(false): already in flight.
+    pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> Option<bool> {
+        if self.choked_us {
+            return None;
+        }
+        Some(self.inflight_requests.insert(chunk))
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
@@ -376,13 +386,18 @@ impl LivePeerState {
     }
 
     /// LocalTorrent E9: a choke discards our requests (BEP 3). Forget them all; blocks still
-    /// on their way are tolerated like after a cancel. Returns how many were forgotten.
-    pub fn forget_inflight_requests(&mut self) -> usize {
+    /// on their way are tolerated like after a cancel, capped at the request window so a peer
+    /// that chokes often cannot bank allowance for unrequested blocks. Returns how many were
+    /// forgotten.
+    pub fn forget_inflight_requests(&mut self, request_window: usize) -> usize {
+        self.choked_us = true;
         let n = self.inflight_requests.len();
         if n > 0 {
+            let cap = u32::try_from(request_window).unwrap_or(u32::MAX);
             self.late_cancelled_request_tolerance = self
                 .late_cancelled_request_tolerance
-                .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+                .saturating_add(u32::try_from(n).unwrap_or(u32::MAX))
+                .min(cap);
             self.inflight_requests.clear();
             self.request_slots_changed.notify_waiters();
         }
@@ -416,4 +431,58 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use librqbit_core::lengths::Lengths;
+
+    use super::*;
+
+    fn live() -> (LivePeerState, Vec<ChunkInfo>, PeerRx) {
+        let (tx, rx) = unbounded_channel();
+        let l = Lengths::new(1 << 20, 65536).unwrap();
+        let chunks = l
+            .iter_chunk_infos(l.validate_piece_index(0).unwrap())
+            .collect();
+        let peer = LivePeerState::new(Id20::new([0; 20]), tx, false, ConnectionKind::Tcp);
+        (peer, chunks, rx)
+    }
+
+    /// E9 QA F2: a request racing a choke is refused instead of being left owed forever.
+    #[test]
+    fn test_e9_request_after_choke_is_refused_until_unchoke() {
+        let (mut p, c, _rx) = live();
+        assert_eq!(p.add_inflight_request(c[0]), Some(true));
+        assert_eq!(p.forget_inflight_requests(128), 1);
+        assert_eq!(p.add_inflight_request(c[1]), None);
+        assert_eq!(p.requested_inflight_count(), 0);
+        p.choked_us = false; // Unchoke
+        assert_eq!(p.add_inflight_request(c[1]), Some(true));
+    }
+
+    /// E9 QA F3: repeated chokes cannot bank late-block allowance past the request window.
+    #[test]
+    fn test_e9_late_block_tolerance_capped_at_request_window() {
+        let (mut p, c, _rx) = live();
+        for _ in 0..3 {
+            p.choked_us = false;
+            for ch in &c {
+                p.add_inflight_request(*ch);
+            }
+            p.forget_inflight_requests(2);
+        }
+        assert!(matches!(
+            p.remove_inflight_request(&c[0]),
+            RemoveInflightRequestResult::LateCanceled
+        ));
+        assert!(matches!(
+            p.remove_inflight_request(&c[1]),
+            RemoveInflightRequestResult::LateCanceled
+        ));
+        assert!(matches!(
+            p.remove_inflight_request(&c[2]),
+            RemoveInflightRequestResult::Unexpected
+        ));
+    }
 }

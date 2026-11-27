@@ -139,4 +139,21 @@ describe("notice text", () => {
     );
     await i18n.changeLanguage("en");
   });
+
+  it("explains network.p2p_blocked (VPN without P2P) in both languages; params do not change the text", async () => {
+    const n = { code: "network.p2p_blocked", params: { seconds: "150", bound: "false" } };
+    await i18n.changeLanguage("pl");
+    expect(noticeText(i18n, n)).toBe(
+      "Od kilku minut nie udało się połączyć z żadnym trackerem, węzłem DHT ani peerem. " +
+        "Najczęstsza przyczyna to VPN bez obsługi P2P. Przełącz się na serwer P2P swojego VPN-a albo wyłącz VPN " +
+        "(wtedy Twój adres IP będzie widoczny dla innych).",
+    );
+    expect(i18n.t("status/p2pBlocked")).toBe("Brak połączeń P2P – sprawdź VPN");
+    await i18n.changeLanguage("en");
+    expect(noticeText(i18n, { ...n, params: { seconds: "150", bound: "true", interface: "NordLynx" } })).toMatch(
+      /^For several minutes no tracker.*VPN without P2P support.*IP address will then be visible/,
+    );
+    expect(noticeText(i18n, { code: "network.p2p_ok", params: {} })).toBe("BitTorrent connections work again.");
+    expect(i18n.t("status/p2pBlocked")).toBe("No P2P connections – check your VPN");
+  });
 });

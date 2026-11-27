@@ -194,3 +194,8 @@ Ten scenariusz najlepiej pokaże `respect_peer_choke`: upstream rozłącza każd
 - `vendor/rqbit/crates/peer_binary_protocol/src/lib.rs`: wiadomości BEP 6 i bit.
 - `vendor/rqbit/crates/librqbit/src/tests/{e2e_peer_wire.rs,bench_e9.rs,mod.rs}`: testy i benchmark.
 - `vendor/rqbit/VENDOR.md`: wiersze 16–20.
+
+
+## Poprawki po QA
+
+Seed z chokerem wysyła teraz keep-alive co min(60 s, połowa limitu odczytu), czyli domyślnie co 5 s, więc zablokowani leecherzy w stylu rqbit (rozłączają po 10 s ciszy) nie zrywają już połączenia. Nowy test e2e (seed z chokerem 1+1 i 3 leecherów z ustawieniami upstream) to potwierdza, a z dawnym odstępem 60 s pada. Zapytanie wysłane w wyścigu z choke jest odrzucane, a nie zostaje „w locie” (F2); tolerancja spóźnionych bloków jest ograniczona do okna zapytań, a bajty do rankingu tit-for-tat liczą się tylko z zamówionych bloków (F3). Benchmark bez regresji: choker_nofast 39,90 ± 0,12 s wobec upstream 44,42 ± 1,02 s (3 przebiegi, 32 MiB).

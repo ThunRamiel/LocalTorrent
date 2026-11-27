@@ -276,6 +276,7 @@ const handlers: Record<string, (a: any) => unknown> = {
     bindInterface: settings.network.bindInterface,
     boundAddress: IFACES.find((i) => i.id === settings.network.bindInterface)?.addresses[0] ?? null,
     online: true,
+    p2pReachable: P2P_BLOCKED ? (tick < 3 ? null : false) : true,
   }),
   security_report: ({ id }) => {
     const x = find(id);
@@ -296,8 +297,12 @@ const handlers: Record<string, (a: any) => unknown> = {
   deepguard_status: (): EngineInfo => ({ ...ENGINES, antivirus: settings.deepguard.useAntivirus ? ENGINES.antivirus : null }),
 };
 
+// `?p2pBlocked` in the URL simulates a network that blocks BitTorrent (notice after 3 s).
+const P2P_BLOCKED = typeof location !== "undefined" && new URLSearchParams(location.search).has("p2pBlocked");
+
 setInterval(() => {
   tick++;
+  if (P2P_BLOCKED && tick === 3) emit({ type: "notice", level: "warn", code: "network.p2p_blocked", params: { seconds: "150", bound: "false" } });
   const full = tick % 10 === 0;
   for (const x of torrents) {
     const active = x.state.kind === "downloading" || x.state.kind === "seeding";

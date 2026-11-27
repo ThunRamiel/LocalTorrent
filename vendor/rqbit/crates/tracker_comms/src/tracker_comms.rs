@@ -36,6 +36,8 @@ pub struct TrackerComms {
     announce_port: u16,
     reqwest_client: reqwest::Client,
     key: u32,
+    // LocalTorrent: the session's UDP client also counts HTTP announces that got a response.
+    udp_client: UdpTrackerClient,
 }
 
 #[derive(Default)]
@@ -181,6 +183,7 @@ impl TrackerComms {
                 announce_port,
                 reqwest_client,
                 key: rand::random(),
+                udp_client: udp_client.clone(),
             });
             let mut futures = FuturesUnordered::new();
             for tracker in trackers {
@@ -294,6 +297,7 @@ impl TrackerComms {
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
+        self.udp_client.note_announce_ok();
         let bytes = response.bytes().await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)

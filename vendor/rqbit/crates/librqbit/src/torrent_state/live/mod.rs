@@ -755,11 +755,18 @@ impl TorrentStateLive {
     }
 
     /// LocalTorrent E9: with `respect_peer_choke` or a choker, connections may idle while one side waits
-    /// for the other; mainstream clients drop a peer after 2 min without any message, so we
-    /// send keep-alives every 60 s. None = upstream default (120 s).
+    /// for the other. Mainstream clients drop a peer after 2 min without any message, rqbit-family
+    /// peers after their read timeout (10 s by default), so keep-alives go out every
+    /// min(60 s, our read timeout / 2). None = upstream default (120 s).
     fn keep_alive_interval(&self) -> Option<Duration> {
         let wire = &self.shared.options.peer_wire;
-        (wire.respect_peer_choke || wire.choker.is_some()).then_some(Duration::from_secs(60))
+        let rw = self
+            .shared
+            .options
+            .peer_read_write_timeout
+            .unwrap_or(Duration::from_secs(10));
+        (wire.respect_peer_choke || wire.choker.is_some())
+            .then(|| (rw / 2).min(Duration::from_secs(60)))
     }
 
     fn choker_peers(&self) -> Vec<ChokerPeer> {
@@ -2007,8 +2014,13 @@ impl PeerHandler {
                     .with_live_mut(handle, "add chunk request", |live| {
                         live.add_inflight_request(chunk)
                     }) {
-                    Some(true) => {}
-                    Some(false) => {
+                    Some(Some(true)) => {}
+                    // Choked since still_owns_piece(): the choke already forgot our requests.
+                    Some(None) => {
+                        trace!(piece = %next, "choked before the request was added, moving on");
+                        break;
+                    }
+                    Some(Some(false)) => {
                         // This request was already in-flight for this peer for this chunk.
                         // This might happen in theory, but not very likely.
                         //
@@ -2045,11 +2057,12 @@ impl PeerHandler {
         // peer's pieces back, so others can fetch them and we ask again after an unchoke.
         // On a BEP 6 connection the peer also rejects each one; those rejects are ignored.
         if self.state.shared.options.peer_wire.respect_peer_choke {
+            let window = self.lock_flow_control("request window").request_window;
             let forgotten = self
                 .state
                 .peers
                 .with_live_mut(self.addr, "forget requests on choke", |l| {
-                    l.forget_inflight_requests()
+                    l.forget_inflight_requests(window)
                 })
                 .unwrap_or(0);
             let released = self
@@ -2155,6 +2168,11 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
+        // Clear before i_am_choked: while i_am_choked is false, choked_us must be false too,
+        // or the requester gets a refused add and abandons a piece it still holds.
+        self.state
+            .peers
+            .with_live_mut(self.addr, "unchoked", |l| l.choked_us = false);
         self.lock_flow_control("i_am_choked = false").i_am_choked = false;
         self.notify_request_slots_changed();
     }
@@ -2175,12 +2193,6 @@ impl PeerHandler {
                 anyhow::bail!("peer sent us an invalid piece {:?}", piece,);
             }
         };
-
-        // Peer chunk/byte counters.
-        self.counters
-            .fetched_bytes
-            .fetch_add(piece.len() as u64, Ordering::Relaxed);
-        self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
         let should_process = self
             .state
@@ -2204,6 +2216,13 @@ impl PeerHandler {
         if !should_process {
             return Ok(());
         }
+
+        // Peer chunk/byte counters. LocalTorrent E9: only for blocks we asked for, so blocks
+        // let through by the late-block tolerance cannot win tit-for-tat choker slots.
+        self.counters
+            .fetched_bytes
+            .fetch_add(piece.len() as u64, Ordering::Relaxed);
+        self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
         // This one is used to calculate download speed.
         self.state

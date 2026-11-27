@@ -36,6 +36,8 @@ type NetworkStatus = {
   bindInterface?: string;   // settings.network.bindInterface as read at start
   boundAddress?: string;    // address in use; null when unbound or offline
   online: boolean;          // false = bound interface is down, nothing transfers (fail closed)
+  p2pReachable: boolean | null; // false = no tracker, DHT node or peer answered (network.p2p_blocked);
+                                // true = something answered; null = not known yet, or offline
 };
 // UI wording: when bindInterface is set, show "pinned to <bindInterface>". There is no VPN flag.
 
@@ -156,9 +158,10 @@ Order for one scan: `scanStarted` → zero or more `quarantined` → `scanFinish
 Changed:
 
 ```ts
-{ seq, type: "notice", level: "info" | "error", code: string, params: Record<string, string> }
+{ seq, type: "notice", level: "info" | "warn" | "error", code: string, params: Record<string, string> }
 // params examples: { interface: "NordLynx" } for network.interface_down / network.interface_up / network.bind_failed,
-// { path } for storage.file_exists / storage.path_missing, {} when nothing applies.
+// { path } for storage.file_exists / storage.path_missing, {} when nothing applies,
+// { seconds: "150", bound: "true" | "false", interface? } for network.p2p_blocked (warn), {} for network.p2p_ok (info).
 
 { seq, type: "statsTick", full, torrents: [{ id, totalBytes, progressBytes, downBps, upBps, peers, etaSecs?, ratio }], session: { downBps, upBps } }
 // `ratio` is new.
@@ -171,7 +174,7 @@ Renamed (keys in `ui/src/locales/{en,pl}.json` already updated by core):
 - `security.defender_unavailable` → `security.antivirus_unavailable`
 - `security.defender_error` → `security.antivirus_error`
 
-New codes: none. Codes the UI may now see more often: `security.scan_failed` (notice, when a scan crashes), `storage.*` in notices when a quarantine move fails, and `input.invalid` with fields `files`, `seedRatio`, `deepguard`, `id`, `quarantineId`. `resume` of a torrent whose files are all quarantined fails with `input.invalid` (field `files`, "all files are quarantined; restore one first"). `quarantine_restore` can fail with `storage.path_invalid` (original path fails the path policy or goes through a symlink/junction) and `storage.file_exists` (something else is at the original path).
+New codes (notice only, `NOTICE_CODES`, contracts §12.1): `network.p2p_blocked` (warn banner + status-bar item "Network blocks BitTorrent" linking to Settings → Network; re-read `network_status` on it) and `network.p2p_ok` (info, replaces the blocked banner, hides after 8 s). Texts in `errors/<code>`. Codes the UI may now see more often: `security.scan_failed` (notice, when a scan crashes), `storage.*` in notices when a quarantine move fails, and `input.invalid` with fields `files`, `seedRatio`, `deepguard`, `id`, `quarantineId`. `resume` of a torrent whose files are all quarantined fails with `input.invalid` (field `files`, "all files are quarantined; restore one first"). `quarantine_restore` can fail with `storage.path_invalid` (original path fails the path policy or goes through a symlink/junction) and `storage.file_exists` (something else is at the original path).
 
 ## Not available yet (open)
 

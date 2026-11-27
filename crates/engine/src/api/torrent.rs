@@ -37,6 +37,9 @@ pub struct EngineConfig {
     /// Replaces the DeepGuard scanner (E8). `None` = the real multi-layer scanner. Tests inject
     /// one to produce verdicts (e.g. Malicious) without writing malware samples to disk.
     pub scanner: Option<ScanHook>,
+    /// No tracker, DHT or peer success for this long while a torrent is active means the network
+    /// blocks BitTorrent (notice `network.p2p_blocked`, §12.1). 150 s by default; tests shorten it.
+    pub p2p_blocked_after: Duration,
 }
 
 /// Resolves an interface id to a local address; `None` = the interface or its address is gone.
@@ -62,6 +65,7 @@ impl EngineConfig {
             initial_peers: Vec::new(),
             bind_resolver: None,
             scanner: None,
+            p2p_blocked_after: Duration::from_secs(150),
         }
     }
 }
@@ -196,6 +200,9 @@ pub struct NetworkStatus {
     pub bound_address: Option<String>,
     /// A session exists, so transfers can run. `false` = the bound interface is down (fail closed).
     pub online: bool,
+    /// BitTorrent traffic works (§12.1): `true` = a tracker, DHT node or peer answered since activity
+    /// started, `false` = nothing answered for `p2p_blocked_after`, `None` = not known yet or offline.
+    pub p2p_reachable: Option<bool>,
 }
 
 /// `security_report` result (§5, E8).

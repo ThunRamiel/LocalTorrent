@@ -24,6 +24,7 @@ use crate::{
     listen::{ListenerMode, ListenerOptions},
     spawn_utils::BlockingSpawner,
     tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
+    torrent_state::live::peer::stats::snapshot::{PeerStatsFilter, PeerStatsFilterState},
 };
 
 const ID_UNCHOKE: u8 = 1;
@@ -409,7 +410,10 @@ async fn choke_midway(fast: bool) {
     });
 
     let done = timeout(Duration::from_secs(30), h.wait_until_completed()).await;
-    if server.is_finished() {
+    // A finished leecher hangs up on the (now useless) fake seed, which then ends with
+    // "leecher hung up": only a server error from an unfinished download is a failure. A
+    // "request while choked" stops the fake, so the download cannot finish and it surfaces.
+    if !matches!(done, Ok(Ok(()))) && server.is_finished() {
         server.await.unwrap().unwrap();
     }
     done.expect("download did not finish after choke/unchoke")
@@ -455,5 +459,54 @@ async fn test_e9_interop_fast_on_off_with_choker() {
                 .unwrap_or_else(|_| panic!("seed_fast={seed_fast} leech_fast={leech_fast}"))
                 .unwrap();
         }
+    }
+}
+
+/// E9 QA F1: rqbit-family peers (upstream librqbit) drop a peer silent for their read timeout.
+/// An E9 seed (choker 1+1, capped upload) keeps the third leecher choked; its keep-alives
+/// (every rw timeout / 2) must keep upstream-configured leechers (no choker, choke ignored)
+/// from hanging up on it. Before the fix (60 s keep-alives) each choked leecher dropped the
+/// seed after one read timeout and reconnected with backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_e9_choked_upstream_leechers_keep_seed_connection() {
+    setup_test_logging();
+    // Read timeout scaled down from the 10 s default so the test stays short. Leechers know
+    // only the seed, so the run is paced by the seed's slots, not by upstream leecher-to-leecher
+    // drops and backoff: two slot holders take ~8 s (1 MiB each at 128 KiB/s), the third
+    // leecher waits choked for that long (several read timeouts), then gets a freed slot.
+    let rw = Some(Duration::from_secs(3));
+    let (dir, torrent, _, _) = make_torrent().await;
+    let mut seed_opts = wire_opts(Some(ChokerOptions { upload_slots: 1 }), false);
+    seed_opts.ratelimits.upload_bps = std::num::NonZeroU32::new(256 * 1024);
+    let (_s, seed_addr) = seeder(seed_opts, torrent.clone(), dir.path(), rw).await;
+
+    let mut keep = Vec::new();
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let out = tempfile::TempDir::with_prefix("rqbit_e9_mixed").unwrap();
+        let mut o = wire_opts(None, false);
+        o.respect_peer_choke = false; // upstream librqbit
+        let l = Session::new_with_opts(out.path().to_owned(), o)
+            .await
+            .unwrap();
+        handles.push(add(&l, torrent.clone(), out.path(), Some(vec![seed_addr]), rw).await);
+        keep.push((l, out));
+    }
+    for h in &handles {
+        timeout(Duration::from_secs(45), h.wait_until_completed())
+            .await
+            .expect("leecher stalled")
+            .unwrap();
+    }
+    for (i, h) in handles.iter().enumerate() {
+        let snap = h.live().unwrap().per_peer_stats_snapshot(PeerStatsFilter {
+            state: PeerStatsFilterState::All,
+        });
+        let seed = &snap.peers[&seed_addr.to_string()].counters;
+        assert_eq!(
+            (seed.errors, seed.connections),
+            (0, 1),
+            "leecher {i} lost its seed connection"
+        );
     }
 }

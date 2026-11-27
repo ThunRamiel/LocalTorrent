@@ -15,6 +15,8 @@ pub use crate::dht::DhtStats;
 pub use crate::dht::{DhtConfig, DhtState, RequestPeersStream};
 pub use librqbit_core::hash_id::Id20;
 pub use persistence::{DhtPersistenceConfig, PersistentDht, dht_listen_addr};
+// LocalTorrent: lets the app count nodes that answered recently (P2P-blocked detection).
+pub use routing_table::NodeStatus;
 
 pub type Dht = Arc<DhtState>;
 

@@ -47,12 +47,17 @@ export const initialState: EngineState = {
 
 const reload = (s: EngineState): EngineState => ({ ...s, seq: null, pending: [], reloads: s.reloads + 1 });
 
-const IFACE_CODES = ["network.interface_down", "network.interface_up"];
+// Each pair replaces itself: interface up replaces down and vice versa, P2P ok replaces blocked.
+const PAIRS = [
+  ["network.interface_down", "network.interface_up"],
+  ["network.p2p_blocked", "network.p2p_ok"],
+];
 
 function addNotice(s: EngineState, n: Omit<Notice, "key">): EngineState {
+  const pair = PAIRS.find((p) => p.includes(n.code));
   const same = (x: Notice) =>
-    IFACE_CODES.includes(n.code)
-      ? IFACE_CODES.includes(x.code) // interface up replaces down and vice versa
+    pair
+      ? pair.includes(x.code)
       : x.code === n.code && JSON.stringify(x.params) === JSON.stringify(n.params);
   const key = s.noticeKey + 1;
   return { ...s, noticeKey: key, notices: [...s.notices.filter((x) => !same(x)), { ...n, key }] };

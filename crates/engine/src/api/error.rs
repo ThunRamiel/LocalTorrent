@@ -121,7 +121,12 @@ pub const ALL_CODES: &[&str] = &[
 ];
 
 /// Codes used only in `notice` events (not errors). Translated like error codes.
-pub const NOTICE_CODES: &[&str] = &["network.interface_up"];
+/// `network.p2p_blocked` / `network.p2p_ok`: P2P-blocked detection (§12.1).
+pub const NOTICE_CODES: &[&str] = &[
+    "network.interface_up",
+    "network.p2p_blocked",
+    "network.p2p_ok",
+];
 
 impl EngineError {
     pub fn code(&self) -> &'static str {

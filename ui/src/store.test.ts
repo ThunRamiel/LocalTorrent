@@ -72,7 +72,7 @@ describe("event reducer", () => {
     expect(s.quarantineTick).toBe(2);
   });
 
-  it("keeps notice params; interface up replaces down; identical notices are not stacked", () => {
+  it("keeps notice params; interface up replaces down, P2P ok replaces blocked; identical notices are not stacked", () => {
     const notice = (seq: number, code: string, params: Record<string, string> = {}): EngineEvent =>
       ({ seq, type: "notice", level: "error", code, params });
     let s = ev(loaded(), notice(11, "network.interface_down", { interface: "NordLynx" }));
@@ -84,6 +84,11 @@ describe("event reducer", () => {
     expect(s.notices.map((n) => n.code)).toEqual(["storage.disk_full", "network.interface_up"]);
     s = reducer(s, { type: "dismissNotice", key: s.notices[0].key });
     expect(s.notices.map((n) => n.code)).toEqual(["network.interface_up"]);
+    s = ev(s, notice(15, "network.p2p_blocked", { seconds: "150", bound: "false" }));
+    expect(s.notices.map((n) => n.code)).toEqual(["network.interface_up", "network.p2p_blocked"]);
+    expect(s.notices[1].params).toEqual({ seconds: "150", bound: "false" });
+    s = ev(s, notice(16, "network.p2p_ok"));
+    expect(s.notices.map((n) => n.code)).toEqual(["network.interface_up", "network.p2p_ok"]);
   });
 
   it("reload action asks for a fresh snapshot (queue moves emit no event)", () => {

@@ -1749,6 +1749,11 @@ impl Session {
         self.listen_addr
     }
 
+    /// LocalTorrent: tracker announces (UDP or HTTP) of this session that got a response.
+    pub fn tracker_announces_ok(&self) -> u64 {
+        self.udp_tracker_client.announce_ok_count()
+    }
+
     #[cfg(test)]
     pub(crate) fn udp_tracker_local_addr(&self) -> SocketAddr {
         self.udp_tracker_client.local_addr()
