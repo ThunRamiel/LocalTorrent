@@ -144,22 +144,8 @@ Built on **[librqbit](https://github.com/ikatson/rqbit)**, with documented patch
 ## Documentation
 
 - 📘 User guide: [English](docs/user/en/README.md) · [Polski](docs/user/pl/README.md)
-- 🗺️ [Roadmap and stage status](docs/roadmap.md)
 - 🧩 [Architecture contracts](docs/architecture/contracts.md)
 - 📊 [Stage reports](docs/reports/) (Polish)
-
-## Roadmap
-
-- [x] Core client: magnets, `.torrent`, pause/resume, persistence, crash recovery
-- [x] Queue, seeding goals, file selection, speed limits, uTP, VPN kill switch
-- [x] DeepGuard scanning and quarantine
-- [x] Protocol parity: choker, BEP 6 (opt-in)
-- [x] P2P-blocked detection
-- [x] Interop with qBittorrent: TCP, uTP, encryption, magnets, kill-and-resume (SHA-256 verified)
-- [x] Protocol encryption (MSE/PE)
-- [ ] Long-run soak test (24 h)
-- [ ] Signed Windows installer and auto-update
-- [ ] Download-speed research (after 1.0)
 
 ## License
 
