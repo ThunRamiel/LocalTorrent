@@ -1111,7 +1111,11 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                // LocalTorrent: match `Err` too (logged in `map_err` above). A `Some(Ok(..))`
+                // pattern disabled this branch on an error, so the other pending checks (each
+                // holding `Arc<Session>`) were not polled again until the next accept.
+                Some(r) = futs.next(), if !futs.is_empty() => {
+                    let Ok((live, checked)) = r else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");

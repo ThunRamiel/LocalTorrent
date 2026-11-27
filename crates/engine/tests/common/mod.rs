@@ -205,7 +205,8 @@ pub async fn wait_for(
         }
         assert!(
             start.elapsed() < within,
-            "timed out waiting; last summary: {s:#?}"
+            "timed out waiting; last summary: {s:#?}; error detail: {:?}",
+            e.details(id).ok().and_then(|d| d.error_detail)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

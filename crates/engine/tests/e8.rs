@@ -320,6 +320,8 @@ fn slow(inner: ScanHook, ms: Arc<AtomicU64>) -> ScanHook {
 
 struct Q {
     s: Seeder,
+    /// Bind it when destructuring (`_root, ..`): `..` drops it at once, deleting the engine's
+    /// data and save folders under it (bitfield writes then fail with `storage.io`).
     _root: TempDir,
     data_dir: std::path::PathBuf,
     save: std::path::PathBuf,
@@ -470,7 +472,12 @@ async fn restore_after_remove() {
         let good = data(100_000, 1);
         let bad = data(200_000, 2);
         let Q {
-            e, id, save, s: _s, ..
+            e,
+            id,
+            save,
+            s: _s,
+            _root,
+            ..
         } = quarantined_engine(&[("good.bin", good.clone()), ("bad.bin", bad.clone())]).await;
         wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;
         e.remove(&id, delete_files).await.unwrap();
@@ -497,7 +504,13 @@ async fn restore_after_remove() {
 /// QA E8 m1: with every file quarantined, resume is refused instead of "seeding" nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_with_every_file_quarantined_is_refused() {
-    let Q { e, id, s: _s, .. } = quarantined_engine(&[
+    let Q {
+        e,
+        id,
+        s: _s,
+        _root,
+        ..
+    } = quarantined_engine(&[
         ("bad.bin", data(200_000, 2)),
         ("sub/bad.bin", data(50_000, 3)),
     ])
@@ -523,6 +536,7 @@ async fn interrupted_quarantine_move_is_repaired_at_start() {
         cfg,
         ev,
         s: _s,
+        _root,
         ..
     } = quarantined_engine(&[("good.bin", data(100_000, 1)), ("bad.bin", bad.clone())]).await;
     wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;

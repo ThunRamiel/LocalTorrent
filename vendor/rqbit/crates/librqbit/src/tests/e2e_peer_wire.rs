@@ -510,3 +510,31 @@ async fn test_e9_choked_upstream_leechers_keep_seed_connection() {
         );
     }
 }
+
+/// LocalTorrent: a failed incoming check (unknown info hash) must not stall another pending
+/// one. Upstream's `Some(Ok(..))` select pattern stopped polling the checks until the next
+/// accept, so B never got its handshake answered, and a dropped session leaked through the
+/// `Arc<Session>` each pending check holds (`test_e2e_download_tcp` task-count failures).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_failed_incoming_check_does_not_stall_others() {
+    setup_test_logging();
+    let (dir, torrent, ih, _) = make_torrent().await;
+    let (_s, addr) = seeder(wire_opts(None, false), torrent, dir.path(), None).await;
+    let mut b = TcpStream::connect(addr).await.unwrap();
+    // B must be accepted (its check pending) before A fails; accept on loopback is immediate.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut a = TcpStream::connect(addr).await.unwrap();
+    a.write_all(&WirePeer::handshake(Id20::new([7; 20]), false))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 68];
+    let refused = timeout(Duration::from_secs(5), a.read(&mut buf))
+        .await
+        .expect("A's check should fail at once");
+    assert!(refused.map_or(true, |n| n == 0), "A is closed unanswered");
+    b.write_all(&WirePeer::handshake(ih, false)).await.unwrap();
+    timeout(Duration::from_secs(5), b.read_exact(&mut buf))
+        .await
+        .expect("B's handshake was not answered: pending checks stalled")
+        .unwrap();
+}
