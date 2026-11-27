@@ -55,21 +55,6 @@ pub trait PeerConnectionHandler {
     fn client_name_and_version(&self) -> &str {
         crate::client_name_and_version()
     }
-    /// LocalTorrent E9: advertise the BEP 6 fast bit in our handshake.
-    fn fast_extension(&self) -> bool {
-        false
-    }
-    /// LocalTorrent E9: send Unchoke right after the bitfield (upstream behaviour). False
-    /// when a choker decides.
-    fn initial_unchoke(&self) -> bool {
-        true
-    }
-    /// LocalTorrent E9: true while silence from the peer is legitimate (one side waits for
-    /// the other, nothing is owed). The reader then keeps waiting past the read timeout, up
-    /// to `read_buf::MAX_EXCUSED_SILENCE`. Asked again at every read timeout.
-    fn may_be_silent(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug)]
@@ -191,11 +176,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         );
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let my_handshake = {
-            let mut h = Handshake::new(self.info_hash, self.peer_id);
-            h.set_supports_fast(self.handler.fast_extension());
-            h
-        };
+        let my_handshake = Handshake::new(self.info_hash, self.peer_id);
         let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
         with_timeout(
             "writing handshake",
@@ -254,8 +235,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.handler.on_connected(now.elapsed());
 
             let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-            let mut handshake = Handshake::new(self.info_hash, self.peer_id);
-            handshake.set_supports_fast(self.handler.fast_extension());
+            let handshake = Handshake::new(self.info_hash, self.peer_id);
             let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
             with_timeout(
                 "writing",
@@ -359,16 +339,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 trace!("sent bitfield");
             }
 
-            if self.handler.initial_unchoke() {
-                let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
-                with_timeout(
-                    "writing",
-                    rwtimeout,
-                    write.write_all(&write_buf[..len]).map_err(Error::Write),
-                )
-                .await?;
-                trace!("sent unchoke");
-            }
+            let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
+            with_timeout(
+                "writing",
+                rwtimeout,
+                write.write_all(&write_buf[..len]).map_err(Error::Write),
+            )
+            .await?;
+            trace!("sent unchoke");
 
             let mut broadcast_closed = false;
 
@@ -499,9 +477,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let reader = async move {
             loop {
-                let message = read_buf
-                    .read_message_excused(&mut read, rwtimeout, || self.handler.may_be_silent())
-                    .await?;
+                let message = read_buf.read_message(&mut read, rwtimeout).await?;
                 trace!("received: {:?}", &message);
 
                 tokio::task::yield_now().await;

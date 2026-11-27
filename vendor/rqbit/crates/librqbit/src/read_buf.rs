@@ -9,10 +9,6 @@ use futures::TryFutureExt;
 use peer_binary_protocol::{Handshake, Message, MessageDeserializeError};
 use tokio::io::AsyncReadExt;
 
-/// LocalTorrent E9: the longest silence `read_message_excused` forgives (BEP 3 peers send
-/// keep-alives about every 2 minutes).
-pub(crate) const MAX_EXCUSED_SILENCE: Duration = Duration::from_secs(180);
-
 // This should be greater than MAX_MSG_LEN
 const BUFLEN: usize = 0x8000; // 32kb
 
@@ -156,25 +152,11 @@ impl ReadBuf {
     }
 
     /// Read a message into the buffer, try to deserialize it and call the callback on it.
-    #[cfg(test)]
     pub async fn read_message(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Message<'_>> {
-        self.read_message_excused(conn, timeout, || false).await
-    }
-
-    /// LocalTorrent E9: like `read_message`, but a read timeout is forgiven while
-    /// `may_be_silent()` says the silence is legitimate, up to `MAX_EXCUSED_SILENCE` in total.
-    /// Retrying is safe: a timed-out `read_vectored` (poll based) consumed nothing.
-    pub async fn read_message_excused(
-        &mut self,
-        conn: &mut BoxAsyncReadVectored,
-        timeout: Duration,
-        may_be_silent: impl Fn() -> bool,
-    ) -> Result<Message<'_>> {
-        let mut excused = Duration::ZERO;
         loop {
             let err = {
                 // A workaround for borrow-checker not understanding early returns.
@@ -210,23 +192,13 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
-                        let size = loop {
-                            match with_timeout(
-                                "reading",
-                                timeout,
-                                conn.read_vectored(&mut self.unfilled_ioslices())
-                                    .map_err(Error::Write),
-                            )
-                            .await
-                            {
-                                Err(Error::Timeout(_))
-                                    if excused < MAX_EXCUSED_SILENCE && may_be_silent() =>
-                                {
-                                    excused += timeout;
-                                }
-                                r => break r?,
-                            }
-                        };
+                        let size = with_timeout(
+                            "reading",
+                            timeout,
+                            conn.read_vectored(&mut self.unfilled_ioslices())
+                                .map_err(Error::Write),
+                        )
+                        .await?;
                         if size == 0 {
                             return Err(Error::PeerDisconnected);
                         }

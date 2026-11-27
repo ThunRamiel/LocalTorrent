@@ -693,9 +693,6 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         runtime_worker_threads: Some(opts.max_blocking_threads as usize),
         ipv4_only: opts.ipv4_only,
         client_name_and_version: None,
-        choker: SessionOptions::default().choker,
-        fast_extension: SessionOptions::default().fast_extension,
-        respect_peer_choke: SessionOptions::default().respect_peer_choke,
     };
 
     #[allow(clippy::needless_update)]

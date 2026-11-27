@@ -40,12 +40,7 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(
-            peer_id,
-            tx,
-            !counters.choker_enabled,
-            connection_kind,
-        ));
+        let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
@@ -218,12 +213,7 @@ impl Peer {
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
                 self.set_state(
-                    PeerState::Live(LivePeerState::new(
-                        peer_id,
-                        tx,
-                        !counters.choker_enabled,
-                        connection_kind,
-                    )),
+                    PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
                     counters,
                 );
             }
@@ -267,11 +257,6 @@ pub(crate) struct LivePeerState {
 
     pub peer_interested: bool,
 
-    // LocalTorrent E9 (choker): whether we choke this peer, and a counter bumped at every
-    // choke so uploads queued before it can be told apart from ones asked for after it.
-    pub am_choking: bool,
-    pub upload_epoch: u32,
-
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
 
@@ -308,8 +293,6 @@ impl LivePeerState {
             peer_id,
             client_name: None,
             peer_interested: initial_interested,
-            am_choking: true,
-            upload_epoch: 0,
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
@@ -372,34 +355,6 @@ impl LivePeerState {
 
         if self.inflight_requests.len() != before {
             self.request_slots_changed.notify_waiters();
-        }
-    }
-
-    /// LocalTorrent E9: a choke discards our requests (BEP 3). Forget them all; blocks still
-    /// on their way are tolerated like after a cancel. Returns how many were forgotten.
-    pub fn forget_inflight_requests(&mut self) -> usize {
-        let n = self.inflight_requests.len();
-        if n > 0 {
-            self.late_cancelled_request_tolerance = self
-                .late_cancelled_request_tolerance
-                .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
-            self.inflight_requests.clear();
-            self.request_slots_changed.notify_waiters();
-        }
-        n
-    }
-
-    /// LocalTorrent E9 (BEP 6): the peer rejected one of our requests. Returns true if it was
-    /// in flight. An unknown reject (e.g. for a request forgotten at a choke) uses up one
-    /// unit of late-block tolerance instead.
-    pub fn on_request_rejected(&mut self, chunk: &ChunkInfo) -> bool {
-        if self.inflight_requests.remove(chunk) {
-            self.request_slots_changed.notify_waiters();
-            true
-        } else {
-            self.late_cancelled_request_tolerance =
-                self.late_cancelled_request_tolerance.saturating_sub(1);
-            false
         }
     }
 

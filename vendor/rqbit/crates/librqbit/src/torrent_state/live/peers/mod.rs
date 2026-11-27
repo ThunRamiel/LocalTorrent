@@ -23,8 +23,6 @@ pub(crate) struct PeerStates {
     pub live_outgoing_peers: RwLock<HashSet<PeerHandle>>,
     pub stats: AggregatePeerStatsAtomic,
     pub states: DashMap<PeerHandle, Peer>,
-    // LocalTorrent E9: with a choker, no peer is assumed interested before it says so.
-    pub choker_enabled: bool,
 }
 
 impl Drop for PeerStates {
@@ -205,7 +203,6 @@ mod tests {
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
             states: Default::default(),
-            choker_enabled: false,
         }
     }
 

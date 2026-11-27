@@ -88,7 +88,6 @@ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 
 use crate::{
     Error,
-    choker::{Choker, ChokerPeer, RECHOKE_INTERVAL},
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
     limits::Limits,
@@ -214,21 +213,11 @@ pub struct TorrentStateLive {
     pub(crate) streams: Arc<TorrentStreams>,
     have_broadcast_tx: tokio::sync::broadcast::Sender<ValidPieceIndex>,
 
-    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<UploadRequest>,
+    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<(
+        tokio::sync::mpsc::UnboundedSender<WriterRequest>,
+        ChunkInfo,
+    )>,
     ratelimits: Limits,
-
-    // LocalTorrent E9. None = upstream: every peer is unchoked on connect.
-    choker: Option<Mutex<Choker>>,
-}
-
-/// A peer's block request waiting for the upload rate limiter.
-struct UploadRequest {
-    addr: PeerHandle,
-    tx: PeerTx,
-    chunk: ChunkInfo,
-    // LocalTorrent E9: the peer's `upload_epoch` when it asked, and whether it speaks BEP 6.
-    epoch: u32,
-    fast: bool,
 }
 
 impl TorrentStateLive {
@@ -274,8 +263,10 @@ impl TorrentStateLive {
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
-        let (ratelimit_upload_tx, ratelimit_upload_rx) =
-            tokio::sync::mpsc::unbounded_channel::<UploadRequest>();
+        let (ratelimit_upload_tx, ratelimit_upload_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
+            ChunkInfo,
+        )>();
         let ratelimits = Limits::new(paused.shared.options.ratelimits);
 
         let state = Arc::new(TorrentStateLive {
@@ -286,7 +277,6 @@ impl TorrentStateLive {
                 stats: Default::default(),
                 states: Default::default(),
                 live_outgoing_peers: Default::default(),
-                choker_enabled: paused.shared.options.peer_wire.choker.is_some(),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
@@ -317,12 +307,6 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
-            choker: paused
-                .shared
-                .options
-                .peer_wire
-                .choker
-                .map(|o| Mutex::new(Choker::new(o))),
         });
 
         state.spawn(
@@ -366,26 +350,6 @@ impl TorrentStateLive {
             format!("[{}]upload_scheduler", state.shared.id),
             state.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
-
-        if state.choker.is_some() {
-            state.spawn(
-                debug_span!(parent: state.shared.span.clone(), "choker"),
-                format!("[{}]choker", state.shared.id),
-                {
-                    let state = Arc::downgrade(&state);
-                    async move {
-                        let mut interval = tokio::time::interval(RECHOKE_INTERVAL);
-                        loop {
-                            interval.tick().await;
-                            match state.upgrade() {
-                                Some(state) => state.rechoke(),
-                                None => return Ok(()),
-                            }
-                        }
-                    }
-                },
-            );
-        }
         Ok(state)
     }
 
@@ -482,15 +446,12 @@ impl TorrentStateLive {
 
     async fn task_upload_scheduler(
         self: Arc<Self>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<UploadRequest>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<(
+            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
+            ChunkInfo,
+        )>,
     ) -> crate::Result<()> {
-        while let Some(req) = rx.recv().await {
-            let UploadRequest { tx, chunk: ci, .. } = &req;
-            // LocalTorrent E9: a block asked for before we choked the peer is not sent (BEP 3),
-            // and does not use up rate-limit tokens.
-            if self.choker.is_some() && !self.send_upload_if_still_unchoked(&req, false) {
-                continue;
-            }
+        while let Some((tx, ci)) = rx.recv().await {
             tokio::select! {
                 _ = tx.closed() => {
                     continue;
@@ -509,37 +470,9 @@ impl TorrentStateLive {
                     }
                 }
             }
-            if self.choker.is_some() {
-                self.send_upload_if_still_unchoked(&req, true);
-            } else {
-                let _ = tx.send(WriterRequest::ReadChunkRequest(*ci));
-            }
+            let _ = tx.send(WriterRequest::ReadChunkRequest(ci));
         }
         Ok(())
-    }
-
-    /// LocalTorrent E9: true if the peer has not been choked since it asked for the block.
-    /// With `send`, queues the block for the writer under the same peer-table lock the
-    /// choker takes to send Choke, so a block never goes out after a choke. A block that
-    /// is dropped is answered with RejectRequest on a BEP 6 connection.
-    fn send_upload_if_still_unchoked(&self, req: &UploadRequest, send: bool) -> bool {
-        self.peers
-            .with_live(req.addr, |l| {
-                let ok = !l.am_choking && l.upload_epoch == req.epoch;
-                if ok && send {
-                    let _ = req.tx.send(WriterRequest::ReadChunkRequest(req.chunk));
-                } else if !ok && req.fast {
-                    let _ = req
-                        .tx
-                        .send(WriterRequest::Message(Message::RejectRequest(Request {
-                            index: req.chunk.piece_index.get(),
-                            begin: req.chunk.offset,
-                            length: req.chunk.size,
-                        })));
-                }
-                ok
-            })
-            .unwrap_or(false)
     }
 
     async fn task_manage_incoming_peer(
@@ -559,7 +492,6 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
-            fast: AtomicBool::new(false),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
@@ -567,7 +499,6 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
-            keep_alive_interval: self.keep_alive_interval(),
             ..Default::default()
         };
         let peer_connection = PeerConnection::new(
@@ -605,7 +536,6 @@ impl TorrentStateLive {
                 handler.on_peer_died(Some(e))?;
             }
         };
-        self.choker_fill_free_slots();
         drop(permit);
         Ok(())
     }
@@ -631,7 +561,6 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
-            fast: AtomicBool::new(false),
             cancel_token: state.cancellation_token.child_token(),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
@@ -640,7 +569,6 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
-            keep_alive_interval: state.keep_alive_interval(),
             ..Default::default()
         };
         let peer_connection = PeerConnection::new(
@@ -687,7 +615,6 @@ impl TorrentStateLive {
                 handler.on_peer_died(Some(e))?;
             }
         }
-        state.choker_fill_free_slots();
         drop(permit);
         Ok(())
     }
@@ -751,73 +678,6 @@ impl TorrentStateLive {
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
                 aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
             );
-        }
-    }
-
-    /// LocalTorrent E9: with `respect_peer_choke` or a choker, connections may idle while one side waits
-    /// for the other; mainstream clients drop a peer after 2 min without any message, so we
-    /// send keep-alives every 60 s. None = upstream default (120 s).
-    fn keep_alive_interval(&self) -> Option<Duration> {
-        let wire = &self.shared.options.peer_wire;
-        (wire.respect_peer_choke || wire.choker.is_some()).then_some(Duration::from_secs(60))
-    }
-
-    fn choker_peers(&self) -> Vec<ChokerPeer> {
-        self.peers
-            .states
-            .iter()
-            .filter_map(|e| {
-                let live = e.value().get_live()?;
-                let c = &e.value().stats.counters;
-                Some(ChokerPeer {
-                    addr: *e.key(),
-                    interested: live.peer_interested,
-                    unchoked: !live.am_choking,
-                    fetched_bytes: c.fetched_bytes.load(Ordering::Relaxed),
-                    uploaded_bytes: c.uploaded_bytes.load(Ordering::Relaxed),
-                })
-            })
-            .collect()
-    }
-
-    /// LocalTorrent E9: choke or unchoke one peer (no-op if already so). A choke bumps the
-    /// peer's upload epoch, so blocks it asked for before are not sent.
-    fn set_choked(&self, addr: PeerHandle, choke: bool) {
-        self.peers.with_live_mut(addr, "set_choked", |l| {
-            if l.am_choking == choke {
-                return;
-            }
-            l.am_choking = choke;
-            let msg = if choke {
-                l.upload_epoch = l.upload_epoch.wrapping_add(1);
-                Message::Choke
-            } else {
-                Message::Unchoke
-            };
-            trace!(?addr, choke, "choker");
-            let _ = l.tx.send(WriterRequest::Message(msg));
-        });
-    }
-
-    /// LocalTorrent E9: the 10 s rechoke round.
-    fn rechoke(&self) {
-        let Some(choker) = &self.choker else { return };
-        let seeding = self.is_finished();
-        let mut choker = choker.lock();
-        let peers = self.choker_peers();
-        let unchoke = choker.rechoke(&peers, seeding, Instant::now());
-        for p in &peers {
-            self.set_choked(p.addr, !unchoke.contains(&p.addr));
-        }
-    }
-
-    /// LocalTorrent E9: between rounds, give free upload slots to waiting peers at once
-    /// (a holder left or lost interest, or a peer became interested while there was room).
-    pub(crate) fn choker_fill_free_slots(&self) {
-        let Some(choker) = &self.choker else { return };
-        let mut choker = choker.lock();
-        while let Some(addr) = choker.fill_free_slot(&self.choker_peers(), Instant::now()) {
-            self.set_choked(addr, false);
         }
     }
 
@@ -1160,8 +1020,6 @@ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
 struct PeerFlowControl {
     i_am_choked: bool,
-    // LocalTorrent E9: whether we told the peer we are interested.
-    am_interested: bool,
     request_window: usize,
 }
 
@@ -1169,7 +1027,6 @@ impl PeerFlowControl {
     fn new(max_request_window: usize) -> Self {
         Self {
             i_am_choked: true,
-            am_interested: false,
             request_window: max_request_window,
         }
     }
@@ -1197,9 +1054,6 @@ struct PeerHandler {
 
     first_message_received: AtomicBool,
 
-    // LocalTorrent E9: both handshakes set the BEP 6 bit.
-    fast: AtomicBool,
-
     cancel_token: CancellationToken,
 
     client_name_and_version: String,
@@ -1225,12 +1079,6 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             self.on_bitfield_notify.notify_waiters();
         }
 
-        // BEP 6: fast messages on a connection that did not negotiate the extension are a
-        // protocol error; the connection MUST be closed.
-        if message.is_fast_extension() && !self.is_fast() {
-            anyhow::bail!("peer sent {message:?} without negotiating the fast extension");
-        }
-
         match message {
             Message::Request(request) => {
                 self.on_download_request(request)
@@ -1250,15 +1098,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 trace!("keepalive received");
             }
             Message::Have(h) => self.on_have(h),
-            Message::NotInterested => self.on_peer_not_interested(),
-            Message::HaveAll => self.on_have_all_or_none(true),
-            Message::HaveNone => self.on_have_all_or_none(false),
-            Message::RejectRequest(r) => {
-                self.on_request_rejected(r).context("on_request_rejected")?
+            Message::NotInterested => {
+                trace!("received \"not interested\", but we don't process it yet")
             }
-            // Advisory (BEP 6): we may ignore both. We do not request while choked.
-            Message::SuggestPiece(i) => trace!(piece = i, "suggest piece (ignored)"),
-            Message::AllowedFast(i) => trace!(piece = i, "allowed fast (ignored)"),
             Message::Cancel(_) => {
                 trace!("received \"cancel\", but we don't process it yet")
             }
@@ -1304,33 +1146,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize> {
         let g = self.state.lock_read("serialize_bitfield_message_to_buf");
-        let have = g.get_chunks()?.get_have_pieces();
-        // BEP 6: the first message is exactly one of HaveAll, HaveNone or Bitfield.
-        if self.is_fast() {
-            let total = self.state.lengths.total_pieces() as usize;
-            let bits = &have.as_slice()[..total];
-            let msg = if self.state.torrent().options.disable_upload() || bits.not_any() {
-                Message::HaveNone
-            } else if bits.all() {
-                Message::HaveAll
-            } else {
-                Message::Bitfield(ByteBuf(have.as_bytes()))
-            };
-            let len = msg.serialize(buf, &Default::default)?;
-            trace!("sending: {:?}, length={}", &msg, len);
-            return Ok(len);
-        }
-        let msg = Message::Bitfield(ByteBuf(have.as_bytes()));
+        let msg = Message::Bitfield(ByteBuf(g.get_chunks()?.get_have_pieces().as_bytes()));
         let len = msg.serialize(buf, &Default::default)?;
         trace!("sending: {:?}, length={}", &msg, len);
         Ok(len)
     }
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
-        self.fast.store(
-            self.state.shared.options.peer_wire.fast_extension && handshake.supports_fast(),
-            Ordering::Relaxed,
-        );
         self.state.set_peer_live(self.addr, handshake, ckind);
         Ok(())
     }
@@ -1412,9 +1234,6 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn should_send_bitfield(&self) -> bool {
-        if self.is_fast() {
-            return true;
-        }
         if self.state.torrent().options.disable_upload() {
             return false;
         }
@@ -1452,35 +1271,6 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
-    }
-
-    fn fast_extension(&self) -> bool {
-        self.state.shared.options.peer_wire.fast_extension
-    }
-
-    fn initial_unchoke(&self) -> bool {
-        self.state.choker.is_none()
-    }
-
-    fn may_be_silent(&self) -> bool {
-        let wire = &self.state.shared.options.peer_wire;
-        if !wire.respect_peer_choke && wire.choker.is_none() {
-            return false;
-        }
-        // We wait for the peer to unchoke us (respect_peer_choke), or the peer, interested,
-        // waits for an upload slot or is between requests (choker).
-        let we_wait = wire.respect_peer_choke && {
-            let f = self.lock_flow_control("may_be_silent");
-            f.i_am_choked && f.am_interested
-        };
-        self.state
-            .peers
-            .with_live(self.addr, |l| {
-                // Nothing is owed on the connection, and one side waits for the other.
-                l.requested_inflight_count() == 0
-                    && (we_wait || (wire.choker.is_some() && l.peer_interested))
-            })
-            .unwrap_or(false)
     }
 }
 
@@ -1754,56 +1544,21 @@ impl PeerHandler {
             }
         };
 
-        let ready = self
+        if !self
             .state
             .lock_read("is_chunk_ready_to_upload")
             .get_chunks()?
-            .is_chunk_ready_to_upload(&chunk_info);
-        let fast = self.is_fast();
-        let reject = || {
-            let _ = self
-                .tx
-                .send(WriterRequest::Message(Message::RejectRequest(request)));
-        };
-        if !ready {
-            if fast {
-                // BEP 6: answer instead of disconnecting.
-                reject();
-                return Ok(());
-            }
+            .is_chunk_ready_to_upload(&chunk_info)
+        {
             anyhow::bail!(
                 "got request for a chunk that is not ready to upload. chunk {:?}",
                 chunk_info
             );
         }
 
-        // LocalTorrent E9: a choked peer's request is ignored (BEP 3) or rejected (BEP 6).
-        let mut epoch = 0;
-        if self.state.choker.is_some() {
-            let choked = self
-                .state
-                .peers
-                .with_live(self.addr, |l| {
-                    epoch = l.upload_epoch;
-                    l.am_choking
-                })
-                .unwrap_or(true);
-            if choked {
-                trace!(?request, "request from a choked peer");
-                if fast {
-                    reject();
-                }
-                return Ok(());
-            }
-        }
-
-        self.state.ratelimit_upload_tx.send(UploadRequest {
-            addr: self.addr,
-            tx: self.tx.clone(),
-            chunk: chunk_info,
-            epoch,
-            fast,
-        })?;
+        self.state
+            .ratelimit_upload_tx
+            .send((self.tx.clone(), chunk_info))?;
         Ok(())
     }
 
@@ -1915,7 +1670,6 @@ impl PeerHandler {
                     .ok()
                     .ok_or(Error::PeerTaskDead)?;
                     current = new_value;
-                    h.lock_flow_control("am_interested").am_interested = new_value;
                 }
                 Ok(())
             }
@@ -1996,11 +1750,6 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
-                if !self.still_owns_piece(next) {
-                    trace!(piece = %next, "piece taken from us (choke or reject), moving on");
-                    break;
-                }
-
                 match self
                     .state
                     .peers
@@ -2041,116 +1790,12 @@ impl PeerHandler {
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
-        // LocalTorrent E9: a choke discards our requests (BEP 3). Forget them and give this
-        // peer's pieces back, so others can fetch them and we ask again after an unchoke.
-        // On a BEP 6 connection the peer also rejects each one; those rejects are ignored.
-        if self.state.shared.options.peer_wire.respect_peer_choke {
-            let forgotten = self
-                .state
-                .peers
-                .with_live_mut(self.addr, "forget requests on choke", |l| {
-                    l.forget_inflight_requests()
-                })
-                .unwrap_or(0);
-            let released = self
-                .state
-                .lock_write("release pieces on choke")
-                .get_pieces_mut()
-                .map(|p| p.release_pieces_owned_by(self.addr))
-                .unwrap_or(0);
-            trace!(forgotten, released, "choked: requests dropped");
-            if forgotten > 0 || released > 0 {
-                self.state.new_pieces_notify.notify_waiters();
-            }
-        }
         self.notify_request_slots_changed();
     }
 
     fn on_peer_interested(&self) {
         trace!("peer is interested");
         self.state.peers.mark_peer_interested(self.addr, true);
-        self.state.choker_fill_free_slots();
-    }
-
-    /// LocalTorrent E9: with a choker, a peer that lost interest gives its slot back.
-    /// Without one, upstream behaviour (ignored).
-    fn on_peer_not_interested(&self) {
-        if self.state.choker.is_none() {
-            trace!("received \"not interested\", but we don't process it without a choker");
-            return;
-        }
-        self.state.peers.mark_peer_interested(self.addr, false);
-        self.state.set_choked(self.addr, true);
-        self.state.choker_fill_free_slots();
-    }
-
-    /// BEP 6 HaveAll / HaveNone: a full or an empty bitfield.
-    fn on_have_all_or_none(&self, all: bool) {
-        let total = self.state.lengths.total_pieces() as usize;
-        let mut bf = make_piece_bitfield(&self.state.lengths);
-        bf[..total].fill(all);
-        self.state.peers.update_bitfield(self.addr, bf, total);
-        self.on_bitfield_notify.notify_waiters();
-    }
-
-    /// BEP 6 RejectRequest: the block will not come. Give its piece back to the queue
-    /// (cancelling our other requests for it) so it is fetched elsewhere or later.
-    fn on_request_rejected(&self, r: Request) -> anyhow::Result<()> {
-        let chunk = self
-            .state
-            .lengths
-            .validate_piece_index(r.index)
-            .and_then(|p| {
-                self.state
-                    .lengths
-                    .chunk_info_from_received_data(p, r.begin, r.length)
-            })
-            .with_context(|| format!("peer rejected an invalid request {r:?}"))?;
-        let was_inflight = self
-            .state
-            .peers
-            .with_live_mut(self.addr, "on_request_rejected", |l| {
-                let was = l.on_request_rejected(&chunk);
-                if was {
-                    l.cancel_inflight_requests_for_piece(chunk.piece_index);
-                }
-                was
-            })
-            .unwrap_or(false);
-        if !was_inflight {
-            // E.g. a request we already forgot at a choke.
-            trace!(?r, "reject for a request not in flight");
-            return Ok(());
-        }
-        let released = self
-            .state
-            .lock_write("release rejected piece")
-            .get_pieces_mut()?
-            .release_piece_if_owned_by(chunk.piece_index, self.addr);
-        trace!(?r, released, "request rejected");
-        if released {
-            self.state.new_pieces_notify.notify_waiters();
-        }
-        Ok(())
-    }
-
-    fn is_fast(&self) -> bool {
-        self.fast.load(Ordering::Relaxed)
-    }
-
-    /// LocalTorrent E9: with `respect_peer_choke` or BEP 6, a piece can be taken from us
-    /// while we are still asking for its blocks (choke, reject). Stop asking then.
-    fn still_owns_piece(&self, piece: ValidPieceIndex) -> bool {
-        let wire = &self.state.shared.options.peer_wire;
-        if !(wire.respect_peer_choke || self.is_fast()) {
-            return true;
-        }
-        self.state
-            .lock_read("still_owns_piece")
-            .get_pieces()
-            .ok()
-            .and_then(|p| p.get_inflight(piece))
-            .is_some_and(|i| i.peer == self.addr)
     }
 
     fn on_i_am_unchoked(&self) {
