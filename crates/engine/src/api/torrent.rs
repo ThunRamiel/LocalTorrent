@@ -17,7 +17,7 @@ use super::{
 /// Read once by `Engine::start`. Changing it needs a new session (§13).
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// App data root (`%LOCALAPPDATA%\LocalTorrent`). DHT state goes to `dht\` below it (§11).
+    /// App data root (`%LOCALAPPDATA%\io.github.localtorrent`). DHT state goes to `dht\` below it (§11).
     pub data_dir: PathBuf,
     /// Uses `download_dir`, `listen_port` (0 = any free port), `dht`, `upnp`.
     pub settings: Settings,

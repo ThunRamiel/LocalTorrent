@@ -277,7 +277,7 @@ Contract:
 - Steps, under the command lock:
   1. Take the torrent out of librqbit (`delete` without files), so it neither serves the file nor keeps a handle to it.
   2. Deselect every Malicious file (persisted `only_files`) **before** any move, so neither a crash mid-move nor a failed move leaves a known Malicious file selected or seeded. If no file is left, `desired_state=paused` is persisted too.
-  3. Per Malicious file: insert the record (original path, sha256, reason = High finding ids) **before** the move, so a crash never leaves a moved file without a record; then move the file to `%LOCALAPPDATA%\LocalTorrent\quarantine\<QuarantineId>` (no extension, never overwriting; across volumes: copy, fsync, verify sha256, then delete the source), off the async runtime. A failed move deletes the record and leaves the file in place, still deselected (notice with the error code). If only the sha256 update after a move fails, the file counts as quarantined (notice); restore then refuses it until the record matches.
+  3. Per Malicious file: insert the record (original path, sha256, reason = High finding ids) **before** the move, so a crash never leaves a moved file without a record; then move the file to `%LOCALAPPDATA%\io.github.localtorrent\quarantine\<QuarantineId>` (no extension, never overwriting; across volumes: copy, fsync, verify sha256, then delete the source), off the async runtime. A failed move deletes the record and leaves the file in place, still deselected (notice with the error code). If only the sha256 update after a move fails, the file counts as quarantined (notice); restore then refuses it until the record matches.
   4. Re-add the torrent paused; a full re-check follows and `enforce` resumes it if it should run. If no file is left, the torrent is not re-added and stays `Paused`; `resume` then fails with `input.invalid` (field `files`, "all files are quarantined; restore one first").
   5. Emit `quarantined` per file, then `scanFinished`.
 - librqbit recreates a deselected file as a placeholder at the original path (full length, zeros except bytes of pieces shared with selected files). Known limit: those shared-piece bytes (less than one piece) of the quarantined file can be written again.
@@ -295,7 +295,7 @@ Contract:
 
 ## 11. SQLite schema (v1 in E6, v2 in E8)
 
-- The DB file is `%LOCALAPPDATA%\LocalTorrent\localtorrent.db`. It holds metadata only.
+- The DB file is `%LOCALAPPDATA%\io.github.localtorrent\localtorrent.db`. It holds metadata only.
 - Every connection sets `PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON`. FULL is chosen because the data is small and durability matters more than speed.
 - Migrations use `PRAGMA user_version`.
 
@@ -337,7 +337,7 @@ CREATE TABLE quarantine (
 
 - **Ratio:** librqbit's `uploaded_bytes` covers only the current live session (it is 0 while paused). Core adds up the differences and saves them every 30 s, and on pause and shutdown.
 - **Not stored in SQLite:** have-bitfields (they live in the E6 fastresume files) and per-second stats.
-- librqbit's DHT persistence is redirected to `%LOCALAPPDATA%\LocalTorrent\dht\`.
+- librqbit's DHT persistence is redirected to `%LOCALAPPDATA%\io.github.localtorrent\dht\`.
 
 ### 11.1 Storage API (E6, `crates/engine/src/storage`, owned by storage-engineer)
 

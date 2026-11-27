@@ -289,7 +289,7 @@
     "globalRatio": "Ratio {{ratio}}",
     "globalTime": "Seeding time {{time}}",
     "globalNone": "No goal: seeds without end",
-    "hint": "When a goal is reached the torrent becomes “Completed” and stops uploading. Resuming it manually seeds again. Leave a field empty for no goal of that kind.",
+    "hint": "When a goal is reached the torrent becomes “Completed” and stops uploading. To keep seeding, raise the goal first, then resume the torrent. An empty field uses the global setting.",
     "saved": "Seeding goal saved.",
     "removal": "Removal",
     "removeFromList": "Remove from list…",

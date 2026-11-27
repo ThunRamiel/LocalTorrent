@@ -200,7 +200,7 @@ export function QuarantineView({
       <div className="page">
         <section>
           <p className="lead">
-            {t("quarantine/lead1")} <span className="mono">%LOCALAPPDATA%\LocalTorrent\quarantine</span>
+            {t("quarantine/lead1")} <span className="mono">%LOCALAPPDATA%\io.github.localtorrent\quarantine</span>
             {t("quarantine/lead2")}
           </p>
           {error && <ErrorText error={error} />}

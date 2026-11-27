@@ -289,7 +289,7 @@
     "globalRatio": "Ratio {{ratio}}",
     "globalTime": "Czas seedowania {{time}}",
     "globalNone": "Bez celu: seeduje bez końca",
-    "hint": "Po osiągnięciu celu torrent przechodzi w stan „Ukończony” i przestaje wysyłać. Wznowienie ręczne seeduje dalej. Puste pole oznacza brak celu danego rodzaju.",
+    "hint": "Po osiągnięciu celu torrent przechodzi w stan „Ukończony” i przestaje wysyłać. Aby seedować dalej, najpierw podnieś cel, a potem wznów torrent. Puste pole oznacza wartość z ustawień globalnych.",
     "saved": "Zapisano cel seedowania.",
     "removal": "Usuwanie",
     "removeFromList": "Usuń z listy…",
