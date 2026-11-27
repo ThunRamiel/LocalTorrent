@@ -73,6 +73,8 @@ Goal: download faster than qBittorrent in real swarms, with measured proof. In a
 | R1.4 | "Trade-value" piece selection: first fetch pieces wanted by fast peers that are not yet interested in us, so they unchoke us | hypothesis (not found in the literature) | unknown, measure | medium |
 | R1.5 | Fast start: remember fast peers per torrent, reconnect at once on resume; race many connection attempts and keep the fastest | known techniques | first minutes only | low |
 | R1.6 | Cross-swarm v2: identical files share the BEP 52 root hash across torrents → fetch one file from several swarms or from a local copy | original in practice | large where it applies | high (fork has no v2) |
+| R1.7 | Privacy: I2P support (anonymous swarms, as qBittorrent ≥ 4.6) — owner idea 2026-11-27 | parity / privacy | anonymity vs the swarm (slow, separate swarms) | high (needs an I2P router) |
+| R1.8 | Privacy: VPN leak check at start — verify all traffic incl. tracker DNS leaves via the bound interface; resolve tracker names through the bound interface | privacy | closes the documented DNS limitation | medium |
 
 Rules: researcher (`smart-transfer` role) works only in a sandbox (scratch crate/worktree, local peers) until a gain is measured against the documented baseline; nothing enters `vendor/` or `crates/` without that proof and QA. No changes that harm the swarm (no free-riding, no protocol violations). Results go to `docs/reports/R1-*.md`.
 
