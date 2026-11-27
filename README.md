@@ -32,6 +32,7 @@ Most torrent clients stop caring about a file once its hashes match. **A correct
 ### ⬇️ Downloading
 - **Magnet links and `.torrent` files** — paste (`Ctrl+V`), drag & drop or use the Add dialog.
 - **Standard protocol, modern transport** — TCP and **uTP**, DHT, trackers, PeX, tit-for-tat **choker** with optimistic unchoke.
+- **Protocol encryption (MSE/PE)** — disabled / prefer / require, compatible with qBittorrent's "require encryption" mode.
 - **File selection** — download only the files you need.
 - **Queue** — limit active downloads and seeds, reorder with `Alt+↑/↓`.
 - **Seeding goals** — stop at a ratio or after a seeding time, globally or per torrent.
@@ -154,7 +155,9 @@ Built on **[librqbit](https://github.com/ikatson/rqbit)**, with documented patch
 - [x] DeepGuard scanning and quarantine
 - [x] Protocol parity: choker, BEP 6 (opt-in)
 - [x] P2P-blocked detection
-- [ ] Beta QA campaign: interop with qBittorrent, long-run soak tests
+- [x] Interop with qBittorrent: TCP, uTP, encryption, magnets, kill-and-resume (SHA-256 verified)
+- [x] Protocol encryption (MSE/PE)
+- [ ] Long-run soak test (24 h)
 - [ ] Signed Windows installer and auto-update
 - [ ] Download-speed research (after 1.0)
 

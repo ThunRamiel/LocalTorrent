@@ -44,6 +44,8 @@ The same session also tested LocalTorrent and qBittorrent 5.3.1 against each oth
 | qBittorrent mode | qB → LocalTorrent | LocalTorrent → qB |
 |---|---|---|
 | TCP (default) | ✅ `.torrent` and magnet, including a hard kill at 50 % and resume | ✅ `.torrent` and magnet |
-| uTP only | ❌ outgoing uTP to libtorrent fails (known bug, fix planned) | ✅ |
-| Encryption required | ❌ MSE/PE is not supported yet (planned) | ❌ |
+| uTP only | ✅ `.torrent` and magnet (outgoing uTP fixed, re-tested the same night) | ✅ |
+| Encryption required | ✅ MSE/PE (added, re-tested the same night) | ✅ |
 | Encryption off | ✅ | ✅ |
+
+LocalTorrent set to "require encryption" also works against qBittorrent's default "prefer", in both directions. In that setup, qBittorrent's first connection to us took about 70 s, likely because qBittorrent tries an unencrypted connection first and we refuse it.

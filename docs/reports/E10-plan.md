@@ -143,6 +143,25 @@ Błędy interop:
 2. **Brak szyfrowania MSE/PE (średni dla interop, potwierdzone).** Z qB ustawionym na „wymagaj szyfrowania” nie ma żadnej wymiany w żadnym kierunku. Z domyślnym „preferuj” i z wyłączonym wszystko działa. Część użytkowników i trackerów prywatnych wymaga szyfrowania.
 3. **`create_torrent` w librqbit dopisuje dodatkowy hash pustego kawałka, gdy rozmiar jest dokładną wielokrotnością długości kawałka (niski).** Warunek `remaining_piece_length > 0 && length > 0` po pełnym ostatnim kawałku (`create_torrent_file.rs` ~158). libtorrent odrzuca taki plik („not a valid torrent file”), librqbit go toleruje. Aplikacja nie tworzy torrentów, ale torrenty testowe o takich rozmiarach (np. `kill.rs`: 64 MiB / 64 KiB, `e10_kill_check.rs`: 256 MiB / 256 KiB) mają ten nadmiarowy hash. Repro: utworzyć torrent z pliku 512 MiB z kawałkiem 2 MiB, wynik ma 257 hashy zamiast 256.
 
+## Potwierdzenie po poprawkach uTP i MSE (2026-11-27 noc)
+
+Kod: `main` 138f3b5 (poprawka wychodzącego uTP w `stream_connect.rs`, VENDOR wiersz 26; MSE/PE w `mse.rs`, VENDOR wiersz 27; `network.encryption`, domyślnie `prefer`). Środowisko jak w przebiegu wieczornym: qBittorrent 5.3.1, osobny profil `C:\ltt\interop\qb\profile` z ini przed pierwszym startem (tylko `127.0.0.1`, peer 16881, WebUI 127.0.0.1:18080 z lokalnym hasłem, DHT/LSD/PeX/UPnP OFF, `ResolvePeerCountries=false`, `Advanced\updateCheck=false`, AutoRun wyłączony); `Get-NetTCPConnection`/`Get-NetUDPEndpoint`: nasłuch tylko na loopback. Build w `target/`, `CARGO_BUILD_JOBS=6`, bez zawieszeń exe. K pominięty (`LT_INTEROP_SKIP_K=1`). Dane jak wcześniej (64 MiB, 1 MiB+3 B, 17 B; kawałek 256 KiB), SHA-256 każdego pliku po stronie odbierającej: wszystkie zgodne, `hash_failed=0`.
+
+| Tryb (qB / my) | A: qB → my (.torrent) | B: my → qB (.torrent + addPeers) | C: qB → my (magnet + tracker) | D: my → qB (magnet + tracker) |
+|---|---|---|---|---|
+| qB tylko uTP, szyfr. „preferuj” / my `prefer` | PASS, SHA-256 ok, 36,2 s, `utp` | PASS, SHA-256 ok, 21,2 s, `utp` | PASS, SHA-256 ok, 18,4 s, `utp` | PASS, SHA-256 ok, 3,5 s, `utp` |
+| qB TCP, szyfr. wymagane / my `prefer` | PASS, SHA-256 ok, 28,9 s, `tcp` (MSE) | PASS, SHA-256 ok, 15,7 s, `tcp` (MSE) | PASS, SHA-256 ok, 17,5 s, `tcp` (MSE) | PASS, SHA-256 ok, 19,4 s, `tcp` (MSE) |
+| qB TCP, szyfr. „preferuj” / my `require` | PASS, SHA-256 ok, 31,3 s, `tcp` (MSE) | PASS, SHA-256 ok, 17,6 s, `tcp` (MSE) | PASS, SHA-256 ok, 18,4 s, `tcp` (MSE) | PASS, SHA-256 ok, 87,7 s, `tcp` (MSE; qB połączył się dopiero po 71 s) |
+
+Wniosek: błędy interop 1 (wychodzące uTP do libtorrent) i 2 (brak MSE/PE) z przebiegu wieczornego są **naprawione**. A i C w trybie uTP to połączenia wychodzące od nas (wcześniej 0 partnerów). Gdy którakolwiek strona wymaga szyfrowania, połączenie musi być RC4, więc PASS potwierdza MSE w obu kierunkach. Czasy pochodzą z buildu debug i nie da się ich porównać z benchmarkiem.
+
+Uwagi:
+- Pierwszy przebieg uTP-A: FAIL po stronie przygotowania qB, powtarzalny. Pierwsze `torrents/add` po zmianie `bittorrent_protocol` w `setPreferences` dostaje 409, a qB zostaje w `stalledDL` 0 % bez sprawdzenia danych (ręczny `recheck` → 100 %). To artefakt qB/harnessu, nie produktu. Poprawka w `e10_interop.rs`: jeśli seed nie jest gotowy po 30 s, harness robi `torrents/recheck`. Wynik uTP w tabeli pochodzi z powtórki po tej poprawce (B–D przeszły także w pierwszym przebiegu).
+- Ta poprawka powiększyła future testu i debugowy exe padał na `STATUS_STACK_OVERFLOW` na wątku głównym. Wywołania `qb_seeds` są teraz w `Box::pin`. Dotyczy tylko testu.
+- Nowa zmienna `LT_INTEROP_OUR_ENC=disabled|prefer|require` w `e10_interop.rs` (domyślnie ustawienie silnika, czyli `prefer`). Test wypisuje `E10_INTEROP our encryption: …`.
+- D przy naszym `require` i qB „preferuj”: qB nawiązał połączenie dopiero po 71 s (przy naszym `prefer` 2–3 s). Najpewniej pierwsza próba qB jest jawna, my ją odrzucamy, a qB ponawia z szyfrowaniem dopiero po swoim odstępie ponowień. Niski: dotyczy tylko trybu `require`, a transfer kończy się poprawnie.
+- Sprzątanie: qB zamknięty przez `/api/v2/app/shutdown`, żaden `qbittorrent.exe` nie działa, na portach nikt nie nasłuchuje (tylko `TIME_WAIT`), `C:\ltt\interop` usunięty.
+
 ## Benchmark lokalny vs qBittorrent
 
 Uruchomione 2026-11-27, za zgodą właściciela. Harness: `crates/engine/tests/e10_bench_qb.rs` (`LT_QB_PID=<pid> cargo test --release -p engine --test e10_bench_qb -- --ignored --nocapture bench_vs_qbittorrent`).

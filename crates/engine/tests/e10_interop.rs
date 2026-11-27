@@ -386,6 +386,15 @@ fn magnet(hash: &str) -> String {
 async fn our_engine(data: &Path, save: &Path, port: u16, peers: Vec<SocketAddr>) -> Arc<Engine> {
     let mut cfg = config(data, save, peers);
     cfg.settings.listen_port = port;
+    // LT_INTEROP_OUR_ENC=disabled|prefer|require overrides our MSE policy (default: engine default).
+    if let Ok(v) = std::env::var("LT_INTEROP_OUR_ENC") {
+        cfg.settings.network.encryption =
+            serde_json::from_value(serde_json::json!(v)).expect("LT_INTEROP_OUR_ENC");
+    }
+    println!(
+        "E10_INTEROP our encryption: {:?}",
+        cfg.settings.network.encryption
+    );
     Engine::start(cfg).await.unwrap()
 }
 
@@ -431,7 +440,14 @@ async fn qb_seeds(
     std::fs::create_dir_all(&ldir).unwrap();
     let p = payload(&qdir, seed, via_tracker).await;
     qb_add(Some(&p.torrent), None, &qdir).await;
-    if let Err(err) = qb_wait_done(&p.hash, Duration::from_secs(60)).await {
+    // qB 5.3.1 skips the initial data check for the first add right after a protocol change
+    // in setPreferences (the 409 case): it sits in stalledDL at 0 %. A recheck finds the data.
+    let mut ready = qb_wait_done(&p.hash, Duration::from_secs(30)).await;
+    if ready.is_err() {
+        form("/api/v2/torrents/recheck", &[("hashes", &p.hash)]).await;
+        ready = qb_wait_done(&p.hash, Duration::from_secs(60)).await;
+    }
+    if let Err(err) = ready {
         return format!("FAIL (qB seed setup) {err}");
     }
     let t = Instant::now();
@@ -715,7 +731,7 @@ async fn interop_qbittorrent() {
         for (run, line) in [
             (
                 "A qb->us .torrent",
-                qb_seeds(&e, &sw, &format!("{mode}-A"), s, false, within).await,
+                Box::pin(qb_seeds(&e, &sw, &format!("{mode}-A"), s, false, within)).await,
             ),
             (
                 "B us->qb .torrent",
@@ -723,7 +739,7 @@ async fn interop_qbittorrent() {
             ),
             (
                 "C qb->us magnet+tracker",
-                qb_seeds(&e, &sw, &format!("{mode}-C"), s + 2, true, within).await,
+                Box::pin(qb_seeds(&e, &sw, &format!("{mode}-C"), s + 2, true, within)).await,
             ),
             (
                 "D us->qb magnet+tracker",
