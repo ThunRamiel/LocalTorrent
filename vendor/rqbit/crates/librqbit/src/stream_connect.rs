@@ -141,7 +141,13 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
+    /// LocalTorrent: peers whose last TCP connection closed before sending a byte. libtorrent
+    /// with TCP disabled (qBittorrent "uTP only") still accepts TCP and closes it at once, so
+    /// TCP always won the race and uTP was never tried. The next connect to them starts with uTP.
+    tcp_rejected: TcpRejected,
 }
+
+type TcpRejected = Arc<parking_lot::Mutex<std::collections::HashSet<SocketAddr>>>;
 
 impl StreamConnector {
     pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
@@ -167,6 +173,7 @@ impl StreamConnector {
             bind_ip: config.bind_ip,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
+            tcp_rejected: Default::default(),
         })
     }
 
@@ -256,10 +263,20 @@ impl StreamConnector {
         }
 
         // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
-        // Whoever connects first wins.
+        // Whoever connects first wins. LocalTorrent: uTP goes first (TCP after 1 s or a uTP
+        // failure) for a peer that closed our last TCP connection without sending anything.
+        let utp_first =
+            self.enable_tcp && self.utp_socket.is_some() && self.tcp_rejected.lock().remove(&addr);
+        let utp_failed_notify = tokio::sync::Notify::new();
         let tcp_connect = async {
             if !self.enable_tcp {
                 return Ok(None);
+            }
+            if utp_first {
+                tokio::select! {
+                    _ = utp_failed_notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
             }
             let conn = self.tcp_connect(addr).await?;
             debug!(?addr, "connected over TCP");
@@ -275,7 +292,7 @@ impl StreamConnector {
             };
 
             // Give TCP priority as it's more mature and simpler.
-            if self.enable_tcp {
+            if self.enable_tcp && !utp_first {
                 // wait until either 1 second has passed or TCP failed.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},
@@ -312,6 +329,10 @@ impl StreamConnector {
                     match tcp_res {
                         Ok(Some(stream)) => {
                             let (r, w) = stream.into_split();
+                            let r = TcpReadHalf {
+                                inner: r,
+                                rejected: Some((self.tcp_rejected.clone(), addr)),
+                            };
                             return Ok((ConnectionKind::Tcp, Box::new(r), Box::new(w)));
                         },
                         Ok(None) => {
@@ -332,14 +353,72 @@ impl StreamConnector {
                         },
                         Ok(None) => {
                             utp_err = Some(None);
+                            utp_failed_notify.notify_waiters();
                         }
                         Err(e) => {
                             utp_err = Some(Some(e));
+                            utp_failed_notify.notify_waiters();
                         }
                     }
                 },
             };
         }
+    }
+}
+
+/// LocalTorrent: TCP read half that, if dropped before any byte arrived, records the peer in
+/// `StreamConnector::tcp_rejected`.
+struct TcpReadHalf {
+    inner: tokio::net::tcp::OwnedReadHalf,
+    rejected: Option<(TcpRejected, SocketAddr)>,
+}
+
+impl TcpReadHalf {
+    fn on_read<T>(&mut self, res: &std::io::Result<T>, n: usize) {
+        if res.is_ok() && n > 0 {
+            self.rejected = None;
+        }
+    }
+}
+
+impl Drop for TcpReadHalf {
+    fn drop(&mut self) {
+        if let Some((set, addr)) = self.rejected.take() {
+            let mut set = set.lock();
+            // shortcut: bounded by clearing; marks are lost when > 4096 peers reject TCP at once.
+            if set.len() >= 4096 {
+                set.clear();
+            }
+            set.insert(addr);
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for TcpReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, buf));
+        this.on_read(&res, buf.filled().len() - before);
+        std::task::Poll::Ready(res)
+    }
+}
+
+impl crate::vectored_traits::AsyncReadVectored for TcpReadHalf {
+    fn poll_read_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        vec: &mut [std::io::IoSliceMut<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let res =
+            std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read_vectored(cx, vec));
+        this.on_read(&res, *res.as_ref().unwrap_or(&0));
+        std::task::Poll::Ready(res)
     }
 }
 
@@ -369,6 +448,98 @@ async fn tcp_connect_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// uTP header (BEP 29) with a 1 MiB window.
+    fn utp_hdr(t: u8, conn: u16, seq: u16, ack: u16) -> Vec<u8> {
+        let mut b = vec![(t << 4) | 1, 0];
+        b.extend(conn.to_be_bytes());
+        b.extend(1u32.to_be_bytes());
+        b.extend(0u32.to_be_bytes());
+        b.extend(1_048_576u32.to_be_bytes());
+        b.extend(seq.to_be_bytes());
+        b.extend(ack.to_be_bytes());
+        b
+    }
+
+    /// Fake libtorrent with TCP disabled (qBittorrent "uTP only"): TCP is accepted and closed at
+    /// once; uTP answers SYN like libtorrent (ST_STATE with conn_id = SYN conn_id, ack_nr = SYN
+    /// seq_nr, its first ST_DATA reuses the ST_STATE seq_nr) and echoes data.
+    async fn fake_utp_only_libtorrent() -> SocketAddr {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = tcp.accept().await {
+                drop(s);
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (mut conn, mut seq) = (0u16, 40000u16);
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                let c = u16::from_be_bytes([buf[2], buf[3]]);
+                let s = u16::from_be_bytes([buf[16], buf[17]]);
+                match buf[0] >> 4 {
+                    4 => {
+                        conn = c;
+                        udp.send_to(&utp_hdr(2, conn, seq, s), from).await.unwrap();
+                    }
+                    0 if c == conn.wrapping_add(1) => {
+                        let (mut off, mut next) = (20, buf[1]);
+                        while next != 0 {
+                            next = buf[off];
+                            off += 2 + buf[off + 1] as usize;
+                        }
+                        udp.send_to(&utp_hdr(2, conn, seq, s), from).await.unwrap();
+                        let mut p = utp_hdr(0, conn, seq, s);
+                        p.extend_from_slice(&buf[off..n]);
+                        seq = seq.wrapping_add(1);
+                        udp.send_to(&p, from).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_utp_after_peer_closed_tcp_without_data() {
+        let peer = fake_utp_only_libtorrent().await;
+        let utp = UtpSocketUdp::new_udp("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let c = StreamConnector::new(StreamConnectorArgs {
+            enable_tcp: true,
+            utp_socket: Some(utp),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // First attempt: TCP wins the race and the peer closes it without a byte.
+        let (kind, mut r, w) = c.connect(peer).await.unwrap();
+        assert!(matches!(kind, ConnectionKind::Tcp), "{kind}");
+        let mut b = [0u8; 1];
+        assert!(!matches!(r.read(&mut b).await, Ok(1)));
+        drop((r, w));
+
+        // Retry: uTP goes first and works.
+        let (kind, mut r, mut w) = tokio::time::timeout(Duration::from_secs(5), c.connect(peer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(kind, ConnectionKind::Utp), "{kind}");
+        w.write_all(b"handshake").await.unwrap();
+        let mut got = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"handshake");
+    }
 
     #[tokio::test]
     async fn test_tcp_connect_from_refuses_other_family() {

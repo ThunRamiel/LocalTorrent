@@ -125,6 +125,9 @@ parse_duration = "2"
 pollster = "1"
 quick-xml = "0.41"
 rand = "0.10"
+# LocalTorrent MSE/PE (BEP-less "Message Stream Encryption"): DH modpow and RC4.
+num-bigint = { version = "=0.4.6", default-features = false }
+rc4 = "=0.1.0"
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rlimit = "0.11"

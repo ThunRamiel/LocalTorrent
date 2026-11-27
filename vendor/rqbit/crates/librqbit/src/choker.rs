@@ -45,6 +45,8 @@ pub(crate) struct PeerWireOptions {
     pub choker: Option<ChokerOptions>,
     pub fast_extension: bool,
     pub respect_peer_choke: bool,
+    /// LocalTorrent MSE/PE policy (`SessionOptions::encryption`).
+    pub encryption: crate::Encryption,
 }
 
 /// What the choker needs to know about one live peer.

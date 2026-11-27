@@ -696,6 +696,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         choker: SessionOptions::default().choker,
         fast_extension: SessionOptions::default().fast_extension,
         respect_peer_choke: SessionOptions::default().respect_peer_choke,
+        encryption: SessionOptions::default().encryption,
     };
 
     #[allow(clippy::needless_update)]

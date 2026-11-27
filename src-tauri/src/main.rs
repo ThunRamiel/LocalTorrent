@@ -214,6 +214,30 @@ fn init_logging(
     Ok(guard)
 }
 
+/// Tells the user a second copy cannot start (no window exists yet) and exits cleanly.
+fn already_running() -> ! {
+    tracing::warn!("another LocalTorrent instance holds the database; exiting");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = wide(
+            "LocalTorrent is already running. Use the open window.\n\nLocalTorrent już działa. Użyj otwartego okna.",
+        );
+        let title = wide("LocalTorrent");
+        // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the call; null owner is allowed.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            )
+        };
+    }
+    std::process::exit(0)
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -225,8 +249,12 @@ fn main() {
             // Defaults only: saved settings in the engine's database take precedence (E6).
             let defaults = Settings::with_download_dir(download_dir);
             let cfg = EngineConfig::new(app.path().app_local_data_dir()?, defaults);
-            let engine = tauri::async_runtime::block_on(Engine::start(cfg))
-                .map_err(|e| format!("engine failed to start: {e}"))?;
+            let engine = match tauri::async_runtime::block_on(Engine::start(cfg)) {
+                Ok(engine) => engine,
+                // The engine holds an exclusive DB lock, so this means another instance is running.
+                Err(e) if e.code() == "storage.file_locked" => already_running(),
+                Err(e) => return Err(format!("engine failed to start: {e}").into()),
+            };
             tauri::async_runtime::spawn(forward_events(app.handle().clone(), engine.subscribe()));
             app.manage(AppState { engine });
             Ok(())

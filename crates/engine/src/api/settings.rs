@@ -65,6 +65,23 @@ pub struct Network {
     /// Resume transfers automatically when the interface comes back. When off they come back
     /// paused until the user resumes them.
     pub kill_switch: bool,
+    /// Peer-wire encryption (MSE/PE), outgoing and incoming. Applies on next start.
+    #[serde(default)]
+    pub encryption: Encryption,
+}
+
+/// MSE/PE policy. `Prefer` matches qBittorrent's default ("allow encryption"): encrypted
+/// where the peer can, plain otherwise, so no peer is lost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encryption {
+    /// Plain BitTorrent only.
+    Disabled,
+    /// Try MSE on outgoing connections and fall back to plain; accept both incoming.
+    #[default]
+    Prefer,
+    /// Encrypted (RC4) connections only, both directions.
+    Require,
 }
 
 /// DeepGuard (§9, §13, E8). Applies immediately.

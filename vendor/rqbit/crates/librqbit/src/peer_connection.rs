@@ -98,6 +98,11 @@ pub struct PeerConnectionOptions {
     /// one at a stream's read position after a seek, is requested only after
     /// those, so a smaller window makes streams react faster to seeks.
     pub max_request_window: Option<usize>,
+
+    /// LocalTorrent: MSE/PE policy for outgoing connections (None = Disabled). Set from
+    /// `SessionOptions::encryption`.
+    #[serde(default)]
+    pub encryption: Option<crate::Encryption>,
 }
 
 pub(crate) struct PeerConnection<H> {
@@ -243,12 +248,37 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
+        let (mut ckind, mut read, mut write) = with_timeout(
             "connecting",
             connect_timeout,
             self.connector.connect(self.addr),
         )
         .await?;
+
+        // LocalTorrent MSE/PE: encrypt first; with Prefer, a failed MSE handshake (e.g. a
+        // plain-only peer closing on our DH key) is retried once as a plain connection.
+        let mode = self.options.encryption.unwrap_or_default();
+        if mode != crate::Encryption::Disabled {
+            match with_timeout(
+                "MSE handshake",
+                rwtimeout,
+                crate::mse::initiate(read, write, self.info_hash, mode),
+            )
+            .await
+            {
+                Ok((r, w)) => (read, write) = (r, w),
+                Err(e) if mode == crate::Encryption::Prefer => {
+                    debug!(addr=?self.addr, "MSE failed, retrying plain: {e:#}");
+                    (ckind, read, write) = with_timeout(
+                        "connecting",
+                        connect_timeout,
+                        self.connector.connect(self.addr),
+                    )
+                    .await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
 
         async move {
             self.handler.on_connected(now.elapsed());

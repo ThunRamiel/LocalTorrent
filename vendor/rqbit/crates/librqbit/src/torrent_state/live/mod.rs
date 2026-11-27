@@ -568,6 +568,7 @@ impl TorrentStateLive {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
             keep_alive_interval: self.keep_alive_interval(),
+            encryption: Some(self.shared.options.peer_wire.encryption),
             ..Default::default()
         };
         let peer_connection = PeerConnection::new(
@@ -641,6 +642,7 @@ impl TorrentStateLive {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
             keep_alive_interval: state.keep_alive_interval(),
+            encryption: Some(state.shared.options.peer_wire.encryption),
             ..Default::default()
         };
         let peer_connection = PeerConnection::new(

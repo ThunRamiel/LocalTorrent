@@ -523,6 +523,10 @@ pub struct SessionOptions {
     /// Off = upstream: requests stay in flight and a peer silent for the read timeout
     /// (10 s) is dropped.
     pub respect_peer_choke: bool,
+
+    /// LocalTorrent: MSE/PE peer-wire encryption for outgoing and incoming connections over
+    /// TCP and uTP. Default Disabled (upstream behaviour); the app picks its own default.
+    pub encryption: crate::Encryption,
 }
 
 impl Default for SessionOptions {
@@ -558,6 +562,7 @@ impl Default for SessionOptions {
             choker: Some(crate::ChokerOptions::default()),
             fast_extension: false,
             respect_peer_choke: true,
+            encryption: crate::Encryption::Disabled,
         }
     }
 }
@@ -720,11 +725,12 @@ impl Session {
             } else {
                 None
             };
-            let peer_opts = opts
+            let mut peer_opts = opts
                 .connect
                 .as_ref()
                 .and_then(|p| p.peer_opts)
                 .unwrap_or_default();
+            peer_opts.encryption = Some(opts.encryption);
 
             async fn persistence_factory(
                 opts: &SessionOptions,
@@ -908,6 +914,7 @@ impl Session {
                     choker: opts.choker,
                     fast_extension: opts.fast_extension,
                     respect_peer_choke: opts.respect_peer_choke,
+                    encryption: opts.encryption,
                 },
                 client_name_and_version,
 
@@ -1033,11 +1040,36 @@ impl Session {
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
 
+        // LocalTorrent MSE/PE: plain or encrypted, found by req2^req3 over active torrents.
+        let mut writer = writer;
+        let mut mse_skey = None;
+        let mode = self.peer_opts.encryption.unwrap_or_default();
+        if mode != crate::Encryption::Disabled {
+            let find = |h: &[u8; 20]| {
+                self.db
+                    .read()
+                    .torrents
+                    .values()
+                    .map(|t| t.info_hash())
+                    .find(|ih| crate::mse::req2_hash(ih) == *h)
+            };
+            (reader, writer, mse_skey) = crate::peer_connection::with_timeout(
+                "MSE handshake",
+                rwtimeout,
+                crate::mse::accept(reader, writer, mode, find),
+            )
+            .await
+            .context("MSE handshake")?;
+        }
+
         let mut read_buf = ReadBuf::new();
         let h = read_buf
             .read_handshake(&mut reader, rwtimeout)
             .await
             .context("error reading handshake")?;
+        if mse_skey.is_some_and(|ih| ih != h.info_hash) {
+            bail!("info hash in handshake differs from the MSE SKEY");
+        }
         trace!("received handshake from {addr}: {:?}", h);
 
         if h.peer_id == self.peer_id {
@@ -1154,6 +1186,8 @@ impl Session {
             max_request_window: other
                 .max_request_window
                 .or(self.peer_opts.max_request_window),
+            // Session-wide, like the incoming side: a torrent cannot weaken `Require`.
+            encryption: self.peer_opts.encryption,
         }
     }
 

@@ -162,6 +162,7 @@ mod tests {
             network: Some(Network {
                 bind_interface: Some("VPN".into()),
                 kill_switch: true,
+                ..Default::default()
             }),
             ..Default::default()
         };

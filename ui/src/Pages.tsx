@@ -528,6 +528,19 @@ function Network({ s, run, restartPending, net }: { s: Settings; run: Run; resta
           label={t("net/autoResume")}
           hint={t("net/autoResumeHint")}
         />
+        <label className="field">
+          <span className="lab">{t("net/encryption")}</span>
+          <select
+            className="input w-420"
+            value={s.network.encryption}
+            onChange={(e) => run({ network: { ...s.network, encryption: e.target.value as Settings["network"]["encryption"] } })}
+          >
+            <option value="disabled">{t("net/encDisabled")}</option>
+            <option value="prefer">{t("net/encPrefer")}</option>
+            <option value="require">{t("net/encRequire")}</option>
+          </select>
+          <span className="hint">{t("net/encryptionHint")}</span>
+        </label>
         <details className="tech">
           <summary>{t("net/limits")}</summary>
           <code>{t("net/limitsBody")}</code>

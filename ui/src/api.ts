@@ -19,7 +19,7 @@ export interface Settings {
   /** 0 = unlimited. */
   queue: { maxActiveDownloads: number; maxActiveSeeds: number };
   /** Applies on next start. `killSwitch` means "resume automatically when the interface returns". */
-  network: { bindInterface: string | null; killSwitch: boolean };
+  network: { bindInterface: string | null; killSwitch: boolean; encryption: "disabled" | "prefer" | "require" };
   deepguard: { enabled: boolean; autoScan: boolean; useAntivirus: boolean };
 }
 

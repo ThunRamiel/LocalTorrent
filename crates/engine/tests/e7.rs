@@ -278,6 +278,7 @@ async fn bound_interface_down_pauses_and_up_resumes() {
     cfg.settings.network = Network {
         bind_interface: Some("test-vpn".into()),
         kill_switch: true,
+        ..Default::default()
     };
     let c = current.clone();
     cfg.bind_resolver = Some(BindResolver(Arc::new(move |name: &str| {

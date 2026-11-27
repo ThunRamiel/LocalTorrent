@@ -128,7 +128,7 @@ let settings: Settings = {
   downloadDir: DL, language: "system", theme: "system",
   limits: { downKibps: null, upKibps: 5120 }, listenPort: 50413, dht: true, upnp: true,
   seeding: { ratio: 2, minutes: 1440 }, queue: { maxActiveDownloads: 2, maxActiveSeeds: 5 },
-  network: { bindInterface: null, killSwitch: true },
+  network: { bindInterface: null, killSwitch: true, encryption: "prefer" },
   deepguard: { enabled: true, autoScan: true, useAntivirus: true },
 };
 

@@ -1974,6 +1974,11 @@ async fn new_session(
             }),
             disable_local_service_discovery: !cfg.local_discovery || bound,
             ratelimits: limits_config(&s.limits),
+            encryption: match s.network.encryption {
+                crate::api::Encryption::Disabled => librqbit::Encryption::Disabled,
+                crate::api::Encryption::Prefer => librqbit::Encryption::Prefer,
+                crate::api::Encryption::Require => librqbit::Encryption::Require,
+            },
             ..Default::default()
         },
     )

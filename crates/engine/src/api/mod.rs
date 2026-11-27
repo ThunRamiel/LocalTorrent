@@ -14,8 +14,8 @@ pub use error::{
 pub use event::{EngineEvent, EventKind, SessionRates, StatsEntry, TorrentState, TorrentSummary};
 pub use ids::{FileIndex, QuarantineId, TorrentId};
 pub use settings::{
-    Deepguard, Language, Limits, Network, Queue, Seeding, Settings, SettingsPatch, SettingsUpdate,
-    Theme,
+    Deepguard, Encryption, Language, Limits, Network, Queue, Seeding, Settings, SettingsPatch,
+    SettingsUpdate, Theme,
 };
 pub use torrent::{
     AddOptions, AddSource, BindResolver, EngineConfig, FileEntry, NetInterface, NetworkStatus,

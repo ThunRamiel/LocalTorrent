@@ -433,7 +433,7 @@ Known limits:
 | `limits { downKibps?, upKibps? }` | immediately (librqbit limits can change at runtime) |
 | `seeding { ratio?, minutes? }`, `queue { maxActiveDownloads, maxActiveSeeds }` (E7) | immediately |
 | `deepguard { enabled, autoScan, useAntivirus }` (E8; all `true` by default; `useAntivirus` added in E8 integration) | immediately (read when a scan starts) |
-| `listenPort`, `dht`, `upnp`, `network { bindInterface?, killSwitch }` (E7) | **next start**: these are read only when the session is created, and restarting the session means a full re-check while fastresume is off. `update_settings` returns them in `restartRequired` and emits a `notice`. |
+| `listenPort`, `dht`, `upnp`, `network { bindInterface?, killSwitch, encryption }` (E7; `encryption`: `disabled`/`prefer`/`require`, MSE/PE, default `prefer` like qBittorrent) | **next start**: these are read only when the session is created, and restarting the session means a full re-check while fastresume is off. `update_settings` returns them in `restartRequired` and emits a `notice`. |
 
 There is no PEX switch: librqbit has no option for it, and PEX stays on. If a user need appears, it becomes a patch.
 
