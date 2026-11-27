@@ -151,6 +151,7 @@ pub struct Session {
     pub ipv4_only: bool,
     pub peer_limit: Option<usize>,
     client_name_and_version: String,
+    peer_wire: crate::choker::PeerWireOptions,
 }
 
 /// A 40 character hex string is a v1 info hash. Checking the length alone
@@ -505,6 +506,23 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// LocalTorrent E9: standard choking (tit-for-tat regular slots plus one optimistic
+    /// slot, see `ChokerOptions`). None keeps upstream behaviour: every peer is unchoked on
+    /// connect and `NotInterested` is ignored.
+    pub choker: Option<crate::ChokerOptions>,
+
+    /// LocalTorrent E9: advertise and use the BEP 6 Fast Extension (HaveAll/HaveNone,
+    /// RejectRequest; SuggestPiece and AllowedFast are accepted and ignored). Used only on
+    /// connections where the peer sets the bit too.
+    pub fast_extension: bool,
+
+    /// LocalTorrent E9: when a peer chokes us, forget our requests to it (BEP 3: a choke
+    /// discards them) and give its pieces back to the queue; tolerate a connection that is
+    /// silent because one side waits for the other (up to 3 min, keep-alives every 60 s).
+    /// Off = upstream: requests stay in flight and a peer silent for the read timeout
+    /// (10 s) is dropped.
+    pub respect_peer_choke: bool,
 }
 
 impl Default for SessionOptions {
@@ -535,6 +553,11 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            // E9 defaults: choker on (measured gain, docs/reports/E9-protocol-parity.md),
+            // respect_peer_choke on (BEP 3 correctness), fast off (no measured gain).
+            choker: Some(crate::ChokerOptions::default()),
+            fast_extension: false,
+            respect_peer_choke: true,
         }
     }
 }
@@ -881,6 +904,11 @@ impl Session {
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,
+                peer_wire: crate::choker::PeerWireOptions {
+                    choker: opts.choker,
+                    fast_extension: opts.fast_extension,
+                    respect_peer_choke: opts.respect_peer_choke,
+                },
                 client_name_and_version,
 
                 #[cfg(feature = "disable-upload")]
@@ -1444,6 +1472,7 @@ impl Session {
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     scheduler: opts.scheduler.clone(),
+                    peer_wire: self.peer_wire,
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },

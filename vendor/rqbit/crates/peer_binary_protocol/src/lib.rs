@@ -46,6 +46,12 @@ const MSGID_BITFIELD: MsgId = 5;
 const MSGID_REQUEST: MsgId = 6;
 const MSGID_PIECE: MsgId = 7;
 const MSGID_CANCEL: MsgId = 8;
+// BEP 6 (Fast Extension).
+const MSGID_SUGGEST_PIECE: MsgId = 0x0D;
+const MSGID_HAVE_ALL: MsgId = 0x0E;
+const MSGID_HAVE_NONE: MsgId = 0x0F;
+const MSGID_REJECT_REQUEST: MsgId = 0x10;
+const MSGID_ALLOWED_FAST: MsgId = 0x11;
 const MSGID_EXTENDED: MsgId = 20;
 
 pub const EXTENDED_UT_METADATA_KEY: &[u8] = b"ut_metadata";
@@ -68,6 +74,11 @@ impl MsgIdDebug {
             MSGID_REQUEST => "request",
             MSGID_PIECE => "piece",
             MSGID_CANCEL => "cancel",
+            MSGID_SUGGEST_PIECE => "suggest_piece",
+            MSGID_HAVE_ALL => "have_all",
+            MSGID_HAVE_NONE => "have_none",
+            MSGID_REJECT_REQUEST => "reject_request",
+            MSGID_ALLOWED_FAST => "allowed_fast",
             MSGID_EXTENDED => "extended",
             _ => return None,
         };
@@ -229,6 +240,27 @@ pub enum Message<'a> {
     NotInterested,
     Piece(Piece<ByteBuf<'a>>),
     Extended(ExtendedMessage<ByteBuf<'a>>),
+    // BEP 6 (Fast Extension). Valid only when both handshakes set the fast bit.
+    SuggestPiece(u32),
+    HaveAll,
+    HaveNone,
+    RejectRequest(Request),
+    AllowedFast(u32),
+}
+
+impl Message<'_> {
+    /// True for the BEP 6 messages, which a peer may send only after both sides
+    /// advertised the fast extension in the handshake.
+    pub fn is_fast_extension(&self) -> bool {
+        matches!(
+            self,
+            Message::SuggestPiece(_)
+                | Message::HaveAll
+                | Message::HaveNone
+                | Message::RejectRequest(_)
+                | Message::AllowedFast(_)
+        )
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -271,12 +303,15 @@ impl Message<'_> {
         }
 
         match self {
-            Message::Request(request) | Message::Cancel(request) => {
+            Message::Request(request)
+            | Message::Cancel(request)
+            | Message::RejectRequest(request) => {
                 const TOTAL_LEN: usize = PREAMBLE_LEN + INTEGER_LEN * 3;
                 check_len!(TOTAL_LEN);
                 let msg_id = match self {
                     Message::Request(..) => MSGID_REQUEST,
                     Message::Cancel(..) => MSGID_CANCEL,
+                    Message::RejectRequest(..) => MSGID_REJECT_REQUEST,
                     _ => unsafe { unreachable_unchecked() },
                 };
                 write_preamble!((INTEGER_LEN * 3) as u32, msg_id);
@@ -291,13 +326,20 @@ impl Message<'_> {
                 out[PREAMBLE_LEN..PREAMBLE_LEN + block_len].copy_from_slice(b.as_ref());
                 Ok(total_len)
             }
-            Message::Choke | Message::Unchoke | Message::Interested | Message::NotInterested => {
+            Message::Choke
+            | Message::Unchoke
+            | Message::Interested
+            | Message::NotInterested
+            | Message::HaveAll
+            | Message::HaveNone => {
                 check_len!(PREAMBLE_LEN);
                 let msg_id = match self {
                     Message::Choke => MSGID_CHOKE,
                     Message::Unchoke => MSGID_UNCHOKE,
                     Message::Interested => MSGID_INTERESTED,
                     Message::NotInterested => MSGID_NOT_INTERESTED,
+                    Message::HaveAll => MSGID_HAVE_ALL,
+                    Message::HaveNone => MSGID_HAVE_NONE,
                     _ => unsafe { unreachable_unchecked() },
                 };
                 write_preamble!(0, msg_id);
@@ -317,9 +359,15 @@ impl Message<'_> {
                 out[0..4].copy_from_slice(&0u32.to_be_bytes());
                 Ok(4)
             }
-            Message::Have(v) => {
+            Message::Have(v) | Message::SuggestPiece(v) | Message::AllowedFast(v) => {
                 check_len!(PREAMBLE_LEN + INTEGER_LEN);
-                write_preamble!(INTEGER_LEN as u32, MSGID_HAVE);
+                let msg_id = match self {
+                    Message::Have(..) => MSGID_HAVE,
+                    Message::SuggestPiece(..) => MSGID_SUGGEST_PIECE,
+                    Message::AllowedFast(..) => MSGID_ALLOWED_FAST,
+                    _ => unsafe { unreachable_unchecked() },
+                };
+                write_preamble!(INTEGER_LEN as u32, msg_id);
                 out[5..9].copy_from_slice(&v.to_be_bytes());
                 Ok(9)
             }
@@ -398,10 +446,23 @@ impl Message<'_> {
                 check_msg_len!(0);
                 Ok((Message::NotInterested, total_len))
             }
-            MSGID_HAVE => {
+            MSGID_HAVE | MSGID_SUGGEST_PIECE | MSGID_ALLOWED_FAST => {
                 check_msg_len!(4);
-                let have = buf.read_u32_be().unwrap();
-                Ok((Message::Have(have), total_len))
+                let v = buf.read_u32_be().unwrap();
+                let msg = match msg_id {
+                    MSGID_HAVE => Message::Have(v),
+                    MSGID_SUGGEST_PIECE => Message::SuggestPiece(v),
+                    _ => Message::AllowedFast(v),
+                };
+                Ok((msg, total_len))
+            }
+            MSGID_HAVE_ALL => {
+                check_msg_len!(0);
+                Ok((Message::HaveAll, total_len))
+            }
+            MSGID_HAVE_NONE => {
+                check_msg_len!(0);
+                Ok((Message::HaveNone, total_len))
             }
             MSGID_BITFIELD => {
                 check_msg_len!(min 1);
@@ -411,7 +472,7 @@ impl Message<'_> {
                     .ok_or(MessageDeserializeError::NeedContiguous)?;
                 Ok((Message::Bitfield(ByteBuf::from(data)), total_len))
             }
-            MSGID_REQUEST | MSGID_CANCEL => {
+            MSGID_REQUEST | MSGID_CANCEL | MSGID_REJECT_REQUEST => {
                 check_msg_len!(12);
                 const I32: usize = 4;
                 const I32_3: usize = I32 * 3;
@@ -421,10 +482,10 @@ impl Message<'_> {
                     begin: BE::read_u32(&req[I32..I32 * 2]),
                     length: BE::read_u32(&req[I32 * 2..I32 * 3]),
                 };
-                let req = if msg_id == MSGID_REQUEST {
-                    Message::Request(request)
-                } else {
-                    Message::Cancel(request)
+                let req = match msg_id {
+                    MSGID_REQUEST => Message::Request(request),
+                    MSGID_CANCEL => Message::Cancel(request),
+                    _ => Message::RejectRequest(request),
                 };
                 Ok((req, total_len))
             }
@@ -508,6 +569,19 @@ impl Handshake {
 
     pub fn supports_extended(&self) -> bool {
         self.reserved.to_be_bytes()[5] & 0x10 > 0
+    }
+
+    /// BEP 6: `reserved[7] & 0x04`.
+    pub fn supports_fast(&self) -> bool {
+        self.reserved.to_be_bytes()[7] & 0x04 > 0
+    }
+
+    pub fn set_supports_fast(&mut self, value: bool) {
+        if value {
+            self.reserved |= 0x04;
+        } else {
+            self.reserved &= !0x04;
+        }
     }
 
     #[must_use]
@@ -794,5 +868,50 @@ mod tests {
                 assert_eq!(buf[..len], tmp[..len]);
             }
         }
+    }
+
+    #[test]
+    fn test_fast_extension_messages_roundtrip() {
+        let req = Request::new(7, 16384, 16384);
+        let cases: Vec<(Message<'static>, Vec<u8>)> = vec![
+            (Message::HaveAll, vec![0, 0, 0, 1, 0x0E]),
+            (Message::HaveNone, vec![0, 0, 0, 1, 0x0F]),
+            (Message::SuggestPiece(5), vec![0, 0, 0, 5, 0x0D, 0, 0, 0, 5]),
+            (Message::AllowedFast(9), vec![0, 0, 0, 5, 0x11, 0, 0, 0, 9]),
+            (
+                Message::RejectRequest(req),
+                vec![0, 0, 0, 13, 0x10, 0, 0, 0, 7, 0, 0, 0x40, 0, 0, 0, 0x40, 0],
+            ),
+        ];
+        for (msg, wire) in cases {
+            assert!(msg.is_fast_extension());
+            let mut tmp = [0u8; 32];
+            let len = msg.serialize(&mut tmp, &|| Default::default()).unwrap();
+            assert_eq!(&tmp[..len], &wire[..], "{msg:?}");
+            let (back, blen) = Message::deserialize(&wire, &[]).unwrap();
+            assert_eq!(blen, wire.len());
+            assert_eq!(format!("{back:?}"), format!("{msg:?}"));
+        }
+        assert!(!Message::Choke.is_fast_extension());
+        // Strict lengths: a HaveAll with a payload byte is rejected.
+        assert!(matches!(
+            Message::deserialize(&[0, 0, 0, 2, 0x0E, 0], &[]),
+            Err(MessageDeserializeError::IncorrectMsgLen { .. })
+        ));
+    }
+
+    #[test]
+    fn test_handshake_fast_bit() {
+        let mut h = Handshake::new(Id20::default(), Id20::default());
+        assert!(!h.supports_fast(), "fast is off unless asked for");
+        h.set_supports_fast(true);
+        assert!(h.supports_fast() && h.supports_extended());
+        let mut buf = [0u8; 68];
+        let _ = h.serialize_unchecked_len(&mut buf);
+        assert_eq!(buf[20 + 7] & 0x04, 0x04);
+        let (back, _) = Handshake::deserialize(&buf).unwrap();
+        assert!(back.supports_fast());
+        h.set_supports_fast(false);
+        assert!(!h.supports_fast() && h.supports_extended());
     }
 }
