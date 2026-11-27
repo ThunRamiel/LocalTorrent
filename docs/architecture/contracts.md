@@ -143,7 +143,7 @@ Commands are snake_case. Every command returns `Result<T, UiError>` (§7). Field
 | `move_in_queue` | `id, position` | `()` | E7 |
 | `list_network_interfaces` | none | `NetInterface[]` | E7 |
 | `network_status` | none | `NetworkStatus { bindInterface?, boundAddress?, online }` | E7 |
-| `security_report` | `id` | `TorrentSecurity { scanning, report: SecurityReport | null }` (`null` = never scanned) | E8 |
+| `security_report` | `id` | `TorrentSecurity { scanning, report: SecurityReport | null, partial }` (`null` = never scanned; `partial`, §9) | E8 |
 | `rescan` | `id` | `()` | E8 |
 | `list_quarantine` | none | `QuarantineEntry[]` | E8 |
 | `quarantine_restore` | `quarantineId` | `()` | E8 |
@@ -158,14 +158,14 @@ All events go on one channel, `engine://event`, as a tagged payload `{ "seq": u6
 
 | Event | Payload | When |
 |---|---|---|
-| `torrentAdded` | `TorrentSummary` | after add (a magnet starts in FetchingMetadata) |
+| `torrentAdded` | `TorrentSummary` (E8: includes `scanning`, `verdict`, `scanPartial`) | after add (a magnet starts in FetchingMetadata) |
 | `torrentRemoved` | `id` | after remove |
 | `torrentState` | `id, state, error?` | on every lifecycle transition |
 | `metadataReady` | `id, name, files[]` | magnet resolved |
 | `statsTick` | `full: bool`, `[{ id, totalBytes, progressBytes, downBps, upBps, peers, etaSecs?, ratio }]`, `session: { downBps, upBps }` | every 1 s, only changed torrents; every 10th tick is `full: true` with all torrents |
 | `resync` | none | the backend dropped events for this consumer; the UI must call `list_torrents` |
 | `scanStarted` | `id` | E8: a scan was queued (it may wait for a slot) |
-| `scanFinished` | `id, verdict` | E8: after the report is stored and any quarantine is done |
+| `scanFinished` | `id, verdict, partial` | E8: after the report is stored and any quarantine is done (`partial`, §9) |
 | `quarantined` | `id, quarantineId, file` | E8: one per moved file, before `scanFinished` |
 | `notice` | `level, code, params` | for example a failed background write (params from the error, e.g. `path`), bound interface down or up (`interface`). `params` is a string map, possibly empty |
 
@@ -246,8 +246,8 @@ Contract:
 ## 9. Core ↔ DeepGuard
 
 - **Owner:** DeepGuard owns the scan policy, the verdicts and the quarantine moves (`crates/engine/src/deepguard`). Core (`core/security.rs`) triggers scans, persists reports and quarantine records through Storage, and stops/re-adds the torrent around a move. `module-contracts.md` is aligned with this.
-- **Trigger (E8, implemented):** a torrent's observed state becomes `Seeding` and either it came from `Downloading` or it has no stored scan yet (e.g. it completed just before a crash, or it predates E8); and on `rescan`. Only with `deepguard.enabled` and `deepguard.autoScan` (§13). `rescan` needs `enabled` and a complete torrent (librqbit `finished`, Live or Paused); while a scan runs it is a no-op. Partial data is never scanned as final.
-- **Execution:** at most 2 scans at a time (a semaphore), each on a `spawn_blocking` thread; no Core lock is held while scanning, so transfers and commands never wait for a scan. Applying the result takes the command lock. Shutdown and remove abort a pending scan task.
+- **Trigger (E8, implemented):** a torrent's observed state becomes a finished one (`Seeding`, or `Completed`/`Queued` with librqbit `finished`: seeding goal already met, or no seed slot free) and either it came from `Downloading` or the stored scan has no row for some selected file (never scanned, completed just before a crash, predates E8, or the selection grew, also across a restart); and on `rescan`. Only with `deepguard.enabled` and `deepguard.autoScan` (§13). `rescan` needs `enabled` and a complete torrent (librqbit `finished`, Live or Paused); while a scan runs it is a no-op. Partial data is never scanned as final.
+- **Execution:** at most 2 scans at a time (a semaphore), each on a `spawn_blocking` thread; no Core lock is held while scanning, so transfers and commands never wait for a scan. Applying the result takes the command lock. Shutdown and remove abort a pending scan task; a scan already running on its blocking thread finishes and is discarded, and it keeps its slot until then (so the limit of 2 holds).
 - **Never:** execute, open with an associated program, or modify a scanned file.
 
 **Layers:**
@@ -260,24 +260,27 @@ Contract:
    - real type versus extension (magic bytes);
    - double extensions, bidi control characters;
    - executables or scripts inside media-looking torrents;
-   - ZIP inspection with limits (nesting depth, total unpacked size, compression ratio, file count, time).
+   - ZIP inspection with limits (nesting depth, total unpacked size, compression ratio, file count, time). RAR and 7z contents are not inspected (YARA layer `partial`).
 
 **Verdicts:**
 - The verdict per file and per torrent is a risk level: `NoFindings`, `Low`, `Suspicious`, `Malicious`, or `NotScanned { reason }`. The torrent verdict is the worst file verdict, and `NotScanned` ranks above `NoFindings`, so an unscanned file is never hidden behind "no known threats found".
 - `NoFindings` is shown as "no known threats found", never "safe". `Suspicious`, `Low` and `NotScanned` are never shown as safe either.
+- **Partial scan:** `partial = true` when any layer of any file is not `scanned` (`partial`: e.g. only the first and last 16 MiB of a file over 64 MiB, ZIP limits hit, RAR/7z not inspected; `notScanned`: e.g. no antivirus usable or `useAntivirus` off). Exposed as `TorrentSummary.scanPartial` and `TorrentSecurity.partial`; the UI then says "no known threats found (partial scan)". Rows migrated from schema v1 (`layers = '{}'`) count as partial.
 - Real-time antivirus acts on its own and may block or remove files while we write or read them. We do not prevent it, and we never disable or bypass it. That outcome is reported as `NotScanned { reason: removed_by_av }`, together with the storage code `storage.blocked_by_av`.
 
-**Persistence (E8):** only the latest scan per torrent is kept: `scans` rows are replaced atomically (one row per scanned file, §11). `security_report` rebuilds the report from them (with `scannedAt`); restored torrents get their verdict back at start.
+**Persistence (E8):** only the latest scan per torrent is kept: `scans` rows are replaced atomically (one row per scanned file, §11). `security_report` rebuilds the report from them (with `scannedAt`); restored torrents get their verdict (and `partial`) back at start; a stale verdict whose rows miss a selected file triggers a scan on the first finished state (see Trigger).
 
 **Quarantine (E8, implemented):**
 - `Malicious` triggers quarantine; `Suspicious` flags and explains the file, and the user decides.
 - Steps, under the command lock:
   1. Take the torrent out of librqbit (`delete` without files), so it neither serves the file nor keeps a handle to it.
-  2. Per Malicious file: insert the record (original path, sha256, reason = High finding ids) **before** the move, so a crash never leaves a moved file without a record; then move the file to `%LOCALAPPDATA%\LocalTorrent\quarantine\<QuarantineId>` (no extension, never overwriting; across volumes: copy, fsync, verify sha256, then delete the source), off the async runtime. A failed move deletes the record and leaves the file in place (notice with the error code).
-  3. Deselect the moved files (persisted `only_files`) and re-add the torrent paused; a full re-check follows and `enforce` resumes it if it should run. If no file is left, the torrent is not re-added and stays `Paused` (persisted).
-  4. Emit `quarantined` per file, then `scanFinished`.
+  2. Deselect every Malicious file (persisted `only_files`) **before** any move, so neither a crash mid-move nor a failed move leaves a known Malicious file selected or seeded. If no file is left, `desired_state=paused` is persisted too.
+  3. Per Malicious file: insert the record (original path, sha256, reason = High finding ids) **before** the move, so a crash never leaves a moved file without a record; then move the file to `%LOCALAPPDATA%\LocalTorrent\quarantine\<QuarantineId>` (no extension, never overwriting; across volumes: copy, fsync, verify sha256, then delete the source), off the async runtime. A failed move deletes the record and leaves the file in place, still deselected (notice with the error code). If only the sha256 update after a move fails, the file counts as quarantined (notice); restore then refuses it until the record matches.
+  4. Re-add the torrent paused; a full re-check follows and `enforce` resumes it if it should run. If no file is left, the torrent is not re-added and stays `Paused`; `resume` then fails with `input.invalid` (field `files`, "all files are quarantined; restore one first").
+  5. Emit `quarantined` per file, then `scanFinished`.
 - librqbit recreates a deselected file as a placeholder at the original path (full length, zeros except bytes of pieces shared with selected files). Known limit: those shared-piece bytes (less than one piece) of the quarantined file can be written again.
-- Files are moved, never deleted. Restore is an explicit user action (`quarantine_restore`): it takes the torrent out of librqbit, replaces the placeholder only when the path is that torrent's own deselected file (otherwise only an empty file), moves the file back after verifying its recorded sha256 (never overwriting other data), marks the record restored, reselects the file and re-adds the torrent (full re-check). Quarantine records have no foreign key: they survive removal of the torrent, and restore then only moves the file back.
+- **Start-up repair** (before any torrent is back in librqbit), per record not restored, touching only a file whose sha256 is exactly the recorded one: stored copy complete and the original still there (crash after a cross-volume copy, before deleting the source) → the original, a verified duplicate, is deleted; stored copy missing or partial and the original intact (crash mid-copy) → the partial copy is dropped and the move is done again. A same-length placeholder is told apart by sampling 64 KiB at start, middle and end before any full hash. Anything else is left as it is. Failures become start-up notices.
+- Files are moved, never deleted. Restore is an explicit user action (`quarantine_restore`): it re-applies the §8.4 path policy to the stored original path and refuses (`storage.path_invalid`) if any existing folder on the way is a symlink or junction; it takes the torrent out of librqbit, replaces the placeholder only when the path is that torrent's own deselected file and the file there has exactly that file's length (otherwise only an empty file), moves the file back after verifying its recorded sha256 (never overwriting other data), marks the record restored, reselects the file and re-adds the torrent (full re-check). Quarantine records have no foreign key: they survive removal of the torrent, and restore then only moves the file back. `remove` without `delete_files` deletes librqbit's placeholders of the torrent's quarantined (deselected) files (same exact-length rule, never through a link), so such a restore is not blocked by `storage.file_exists`.
 - Not done in E8: the optional `Zone.Identifier` (Mark-of-the-Web) stream on downloaded files (the helper exists in `deepguard::mark_of_the_web`, not wired).
 
 ## 10. Core ↔ Smart Transfer (E9)

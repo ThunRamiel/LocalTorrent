@@ -2,7 +2,12 @@
 import { useEffect, useReducer } from "react";
 import { listTorrents, onEngineEvent, type EngineEvent, type Snapshot, type TorrentSummary } from "./api";
 
-export const HISTORY = 60;
+export interface Notice {
+  key: number;
+  level: string;
+  code: string;
+  params: Record<string, string>;
+}
 
 export interface EngineState {
   torrents: TorrentSummary[];
@@ -13,14 +18,20 @@ export interface EngineState {
   /** Bumped whenever a reload via `list_torrents` is needed. */
   reloads: number;
   session: { downBps: number; upBps: number };
-  history: { down: number[]; up: number[] };
-  notice: { level: string; code: string } | null;
+  notices: Notice[];
+  noticeKey: number;
+  /** Last scanFinished/quarantined event: the drawer refetches `security_report` when it names its torrent. */
+  security: { id: string; seq: number } | null;
+  /** Bumped on quarantined/scanFinished so the quarantine list is refetched. */
+  quarantineTick: number;
 }
 
 export type Action =
   | { type: "snapshot"; snapshot: Snapshot }
   | { type: "event"; event: EngineEvent }
-  | { type: "dismissNotice" };
+  | { type: "dismissNotice"; key: number }
+  /** Queue moves emit no event, so the UI asks for a fresh snapshot. */
+  | { type: "reload" };
 
 export const initialState: EngineState = {
   torrents: [],
@@ -28,11 +39,24 @@ export const initialState: EngineState = {
   pending: [],
   reloads: 0,
   session: { downBps: 0, upBps: 0 },
-  history: { down: [], up: [] },
-  notice: null,
+  notices: [],
+  noticeKey: 0,
+  security: null,
+  quarantineTick: 0,
 };
 
 const reload = (s: EngineState): EngineState => ({ ...s, seq: null, pending: [], reloads: s.reloads + 1 });
+
+const IFACE_CODES = ["network.interface_down", "network.interface_up"];
+
+function addNotice(s: EngineState, n: Omit<Notice, "key">): EngineState {
+  const same = (x: Notice) =>
+    IFACE_CODES.includes(n.code)
+      ? IFACE_CODES.includes(x.code) // interface up replaces down and vice versa
+      : x.code === n.code && JSON.stringify(x.params) === JSON.stringify(n.params);
+  const key = s.noticeKey + 1;
+  return { ...s, noticeKey: key, notices: [...s.notices.filter((x) => !same(x)), { ...n, key }] };
+}
 
 function apply(s: EngineState, ev: EngineEvent): EngineState {
   const patch = (id: string, f: (t: TorrentSummary) => TorrentSummary) => ({
@@ -52,7 +76,6 @@ function apply(s: EngineState, ev: EngineEvent): EngineState {
       return patch(ev.id, (t) => ({ ...t, name: ev.name }));
     case "statsTick": {
       const byId = new Map(ev.torrents.map((e) => [e.id, e]));
-      const push = (a: number[], v: number) => [...a, v].slice(-HISTORY);
       return {
         ...s,
         torrents: s.torrents.map((t) => {
@@ -60,11 +83,24 @@ function apply(s: EngineState, ev: EngineEvent): EngineState {
           return e ? { ...t, ...e } : t;
         }),
         session: ev.session,
-        history: { down: push(s.history.down, ev.session.downBps), up: push(s.history.up, ev.session.upBps) },
       };
     }
+    case "scanStarted":
+      return patch(ev.id, (t) => ({ ...t, scanning: true }));
+    case "scanFinished":
+      return {
+        // scanPartial is only known if the event carries it; otherwise the next snapshot brings it.
+        ...patch(ev.id, (t) => ({
+          ...t, scanning: false, verdict: ev.verdict,
+          scanPartial: ev.scanPartial ?? ev.partial ?? (ev.verdict.kind === t.verdict?.kind ? t.scanPartial : undefined),
+        })),
+        security: { id: ev.id, seq: ev.seq },
+        quarantineTick: s.quarantineTick + 1,
+      };
+    case "quarantined":
+      return { ...s, security: { id: ev.id, seq: ev.seq }, quarantineTick: s.quarantineTick + 1 };
     case "notice":
-      return { ...s, notice: { level: ev.level, code: ev.code } };
+      return addNotice(s, { level: ev.level, code: ev.code, params: ev.params ?? {} });
     case "resync":
       return s; // handled by the caller
   }
@@ -73,7 +109,9 @@ function apply(s: EngineState, ev: EngineEvent): EngineState {
 export function reducer(s: EngineState, a: Action): EngineState {
   switch (a.type) {
     case "dismissNotice":
-      return { ...s, notice: null };
+      return { ...s, notices: s.notices.filter((n) => n.key !== a.key) };
+    case "reload":
+      return reload(s);
     case "snapshot": {
       // A stale snapshot from an overlapping reload must not roll the list back.
       if (s.seq !== null && a.snapshot.seq < s.seq) return s;

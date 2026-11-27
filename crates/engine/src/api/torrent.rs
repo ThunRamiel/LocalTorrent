@@ -206,4 +206,7 @@ pub struct TorrentSecurity {
     pub scanning: bool,
     /// Latest stored report; `None` = never scanned.
     pub report: Option<SecurityReport>,
+    /// The stored report did not cover everything (some layer `partial` or `notScanned` for
+    /// some file): show "no known threats found (partial scan)". `false` when never scanned.
+    pub partial: bool,
 }

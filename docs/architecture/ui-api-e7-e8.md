@@ -92,7 +92,11 @@ type SecurityReport = {
 type TorrentSecurity = {
   scanning: boolean;          // a scan is queued or running
   report?: SecurityReport;    // latest stored report; null = never scanned
+  partial: boolean;           // the report did not cover everything: some layer of some file is
+                              // "partial" or "notScanned" (no antivirus, file > 64 MiB read in part,
+                              // ZIP limits, RAR/7z not inspected); false when never scanned
 };
+// Example: { "scanning": false, "partial": true, "report": { "torrentName": "x", "verdict": { "kind": "noFindings" }, ... } }
 
 type QuarantineEntry = {
   id: number;                 // quarantineId
@@ -111,6 +115,7 @@ New fields:
 ```ts
 scanning: boolean;        // DeepGuard scan queued or running
 verdict?: Verdict;        // last scan; null = never scanned
+scanPartial: boolean;     // last scan did not cover everything (same rule as TorrentSecurity.partial); false when never scanned
 queuePosition: number;    // 0-based, see move_in_queue
 ratio: number;            // lifetime uploaded / downloaded
 ```
@@ -121,7 +126,8 @@ Security badge mapping (the backend has no separate badge field):
 |---|---|
 | scanning (covers "pending": queued for a slot) | `scanning` |
 | none (not scanned yet, e.g. still downloading) | `!scanning && verdict == null` |
-| clean, shown as "no known threats found" | `verdict.kind == "noFindings"` |
+| clean, shown as "no known threats found" | `verdict.kind == "noFindings" && !scanPartial` |
+| clean but partial, shown as "no known threats found (partial scan)" | `verdict.kind == "noFindings" && scanPartial` |
 | low / suspicious / malicious | `verdict.kind` |
 | not scanned (with reason) | `verdict.kind == "notScanned"` |
 
@@ -142,7 +148,7 @@ New:
 ```ts
 { seq, type: "scanStarted",  id }
 { seq, type: "quarantined",  id, quarantineId: number, file: string }   // one per moved file
-{ seq, type: "scanFinished", id, verdict: Verdict }                     // after the report is stored and quarantine is done
+{ seq, type: "scanFinished", id, verdict: Verdict, partial: boolean }  // after the report is stored and quarantine is done; partial = new scanPartial
 ```
 
 Order for one scan: `scanStarted` → zero or more `quarantined` → `scanFinished`. After `scanFinished`, refresh `security_report(id)` and, if there were `quarantined` events, `list_quarantine()`. A quarantine re-adds the torrent, so `torrentState` events (Checking, then Seeding or Paused) follow too.
@@ -165,7 +171,7 @@ Renamed (keys in `ui/src/locales/{en,pl}.json` already updated by core):
 - `security.defender_unavailable` → `security.antivirus_unavailable`
 - `security.defender_error` → `security.antivirus_error`
 
-New codes: none. Codes the UI may now see more often: `security.scan_failed` (notice, when a scan crashes), `storage.*` in notices when a quarantine move fails, and `input.invalid` with fields `files`, `seedRatio`, `deepguard`, `id`, `quarantineId`.
+New codes: none. Codes the UI may now see more often: `security.scan_failed` (notice, when a scan crashes), `storage.*` in notices when a quarantine move fails, and `input.invalid` with fields `files`, `seedRatio`, `deepguard`, `id`, `quarantineId`. `resume` of a torrent whose files are all quarantined fails with `input.invalid` (field `files`, "all files are quarantined; restore one first"). `quarantine_restore` can fail with `storage.path_invalid` (original path fails the path policy or goes through a symlink/junction) and `storage.file_exists` (something else is at the original path).
 
 ## Not available yet (open)
 

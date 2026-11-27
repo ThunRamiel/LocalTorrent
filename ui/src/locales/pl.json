@@ -1,50 +1,55 @@
 {
   "app": {
-    "title": "LocalTorrent",
-    "empty": "Brak torrentów",
-    "emptyHint": "Dodaj link magnet albo plik .torrent lub upuść plik .torrent na to okno.",
-    "noMatch": "Żaden torrent nie pasuje do filtra"
+    "title": "LocalTorrent"
   },
   "common": {
     "cancel": "Anuluj",
     "close": "Zamknij",
-    "dismiss": "Zamknij",
+    "dismiss": "Zamknij powiadomienie",
     "loading": "Wczytywanie…",
     "technicalDetails": "Szczegóły techniczne",
-    "yes": "Tak",
-    "no": "Nie"
+    "save": "Zapisz"
   },
-  "top": {
-    "add": "Dodaj",
-    "pause": "Wstrzymaj zaznaczony",
-    "resume": "Wznów zaznaczony",
-    "filter": "Filtruj po nazwie…",
-    "theme": "Przełącz motyw jasny / ciemny",
+  "nav": {
+    "label": "Nawigacja",
+    "add": "Dodaj torrent",
+    "torrents": "Torrenty",
+    "manage": "Zarządzanie",
+    "queue": "Kolejka",
+    "quarantine": "Kwarantanna",
     "settings": "Ustawienia"
   },
-  "side": {
-    "label": "Filtry",
+  "filter": {
     "all": "Wszystkie",
     "downloading": "Pobierane",
     "seeding": "Seedowane",
+    "queued": "W kolejce",
+    "completed": "Ukończone",
     "paused": "Wstrzymane",
-    "checking": "Sprawdzane",
     "errors": "Błędy",
-    "download": "Pobieranie",
-    "upload": "Wysyłanie"
+    "security": "Bezpieczeństwo"
+  },
+  "toolbar": {
+    "label": "Akcje torrentów",
+    "selected": "Zaznaczono: {{n}}",
+    "onList": "Na liście: {{n}}",
+    "search": "Szukaj po nazwie"
   },
   "table": {
     "label": "Torrenty",
+    "queue": "Pozycja w kolejce",
     "name": "Nazwa",
     "progress": "Postęp",
     "state": "Stan",
-    "down": "Prędkość pobierania",
-    "up": "Prędkość wysyłania",
-    "eta": "ETA",
-    "peers": "Peery"
+    "down": "Pobieranie",
+    "up": "Wysyłanie",
+    "eta": "Pozostały czas",
+    "ratio": "Ratio",
+    "peers": "Peery",
+    "deepguard": "DeepGuard"
   },
   "state": {
-    "fetchingMetadata": "Pobieranie metadanych",
+    "fetchingMetadata": "Metadane…",
     "checking": "Sprawdzanie",
     "paused": "Wstrzymany",
     "downloading": "Pobieranie",
@@ -52,32 +57,243 @@
     "queued": "W kolejce",
     "completed": "Ukończony",
     "error": "Błąd",
-    "pausedHint": "pozostanie wstrzymany"
+    "pausedHint": "pozostanie wstrzymany",
+    "queuedAt": "W kolejce · #{{n}}"
+  },
+  "errorShort": {
+    "storage.path_missing": "Brak folderu",
+    "storage.disk_full": "Pełny dysk",
+    "storage.permission_denied": "Brak uprawnień",
+    "storage.file_locked": "Plik w użyciu",
+    "storage.blocked_by_av": "Zablokował antywirus",
+    "storage.io": "Błąd dysku",
+    "core.metadata_timeout": "Brak metadanych",
+    "network.interface_down": "Interfejs wyłączony"
+  },
+  "dg": {
+    "pending": {
+      "short": "Po ukończeniu",
+      "long": "Skan nastąpi po ukończeniu pobierania"
+    },
+    "unscanned": {
+      "short": "Jeszcze nie skanowano",
+      "long": "Ten torrent nie był jeszcze skanowany"
+    },
+    "scanning": {
+      "short": "Skanowanie…",
+      "long": "Trwa skanowanie"
+    },
+    "noFindings": {
+      "short": "Brak zagrożeń",
+      "long": "Nie znaleziono znanych zagrożeń"
+    },
+    "noFindingsPartial": {
+      "short": "Brak zagrożeń (częściowo)",
+      "long": "Nie znaleziono znanych zagrożeń (skan częściowy)"
+    },
+    "low": {
+      "short": "Uwagi",
+      "long": "Drobne uwagi, bez zagrożenia"
+    },
+    "suspicious": {
+      "short": "Podejrzany",
+      "long": "Podejrzane pliki: decyzja należy do Ciebie"
+    },
+    "malicious": {
+      "short": "Kwarantanna",
+      "long": "Wykryto złośliwy plik: przeniesiono do kwarantanny"
+    },
+    "notScanned": {
+      "short": "Nie skanowano",
+      "long": "Nie wszystkie warstwy zostały sprawdzone"
+    }
+  },
+  "actions": {
+    "resume": "Wznów",
+    "pause": "Wstrzymaj",
+    "more": "Więcej akcji",
+    "up": "W górę kolejki",
+    "down": "W dół kolejki",
+    "remove": "Usuń",
+    "removeDots": "Usuń…",
+    "copyHash": "Kopiuj info-hash",
+    "rescan": "Skanuj ponownie",
+    "securityReport": "Raport bezpieczeństwa"
   },
   "details": {
-    "label": "Szczegóły torrenta",
+    "label": "Szczegóły",
+    "close": "Zamknij szczegóły (Esc)",
     "overview": "Przegląd",
     "files": "Pliki",
     "peers": "Peery",
-    "none": "Zaznacz torrent, aby zobaczyć szczegóły.",
-    "name": "Nazwa",
-    "size": "Rozmiar",
-    "savePath": "Zapis do",
-    "state": "Stan",
-    "uploaded": "Wysłano (ta sesja)",
+    "security": "Bezpieczeństwo",
+    "options": "Opcje",
+    "multiTitle": "Zaznaczone torrenty: {{n}}",
+    "totalSize": "Łączny rozmiar",
+    "speedNow": "↓ / ↑ teraz",
+    "resumeAll": "Wznów wszystkie",
+    "pauseAll": "Wstrzymaj wszystkie",
+    "bulkHint": "Akcje wykonują się po kolei dla każdego torrenta. Błędy pokażą się przy konkretnych pozycjach.",
+    "etaAt": "Pozostało ok. {{eta}} przy {{speed}}",
+    "checkingHint": "Sprawdzanie zapisanych danych…",
+    "queuedHint": "Czeka na wolny slot pobierania (zajęte: {{n}} z {{max}})",
+    "queuedHintNoMax": "Czeka w kolejce",
+    "completedHint": "Cel seedowania osiągnięty. Torrent nie wysyła już danych.",
+    "retry": "Spróbuj ponownie",
+    "metaTitle": "Czekam na metadane od peerów",
+    "metaHint": "Połączeni peerzy: {{n}}. Po pobraniu metadanych pojawi się lista plików.",
+    "ofSize": "{{done}} z {{total}}",
+    "ratio": "Ratio",
+    "goal": "/ cel {{v}}",
+    "global": "(globalny)",
+    "seedTime": "Czas seedowania",
+    "downloadedTotal": "Pobrano łącznie",
+    "uploadedTotal": "Wysłano łącznie",
+    "downSpeed": "Pobieranie",
+    "upSpeed": "Wysyłanie",
+    "savePath": "Folder zapisu",
+    "queuePosition": "Pozycja w kolejce",
     "hashFailed": "Nieudane hashe",
     "infoHash": "Info-hash",
-    "progress": "Postęp",
     "noMetadata": "Lista plików pojawi się po pobraniu metadanych.",
+    "noFiles": "Ten torrent nie ma plików."
+  },
+  "files": {
+    "saved": "Zapisano wybór plików.",
+    "selectAll": "Zaznacz wszystkie pliki",
+    "all": "Wszystkie",
+    "summary": "Wybrano {{n}} z {{m}} · {{size}}",
+    "label": "Pliki torrenta",
     "file": "Plik",
-    "noPeers": "Brak połączonych peerów.",
+    "size": "Rozmiar",
+    "progress": "Postęp",
+    "lastTitle": "Musi zostać wybrany co najmniej jeden plik",
+    "quarantinedTitle": "Plik w kwarantannie. Przywróć go w widoku Kwarantanna.",
+    "download": "Pobieraj {{path}}",
+    "quarantined": "W kwarantannie",
+    "lastHint": "Ostatniego wybranego pliku nie można odznaczyć. Aby nic nie pobierać, wstrzymaj albo usuń torrent.",
+    "changed": "Zmieniono wybór plików. Odznaczone pliki nie będą pobierane ani seedowane; już pobrane dane zostają na dysku.",
+    "undo": "Cofnij",
+    "apply": "Zastosuj"
+  },
+  "peers": {
+    "inactive": "Torrent nie jest aktywny, więc nie ma połączeń.",
+    "none": "Brak połączonych peerów.",
+    "hint": "Połączonych: {{n}} · odświeżane co 2 s.",
+    "shown": "Pokazano {{n}} z największym transferem.",
     "address": "Adres",
     "client": "Klient",
-    "noFiles": "Ten torrent nie ma plików.",
-    "selected": "Pobierany",
-    "connection": "Połączenie",
-    "peerDownloaded": "Odebrano od peera",
-    "peerUploaded": "Wysłano do peera"
+    "connection": "Poł.",
+    "received": "Odebrano",
+    "sent": "Wysłano",
+    "unknown": "nieznany"
+  },
+  "verdict": {
+    "noFindings": {
+      "title": "Nie znaleziono znanych zagrożeń",
+      "body": "DeepGuard i antywirus nie znalazły znanych wzorców zagrożeń. To nie jest gwarancja bezpieczeństwa: skanery rozpoznają tylko to, co już znają."
+    },
+    "noFindingsPartial": {
+      "title": "Nie znaleziono znanych zagrożeń (skan częściowy)",
+      "body": "W sprawdzonych częściach nie znaleziono nic znanego, ale nie wszystko dało się przeskanować (szczegóły w warstwach poniżej). To nie jest gwarancja bezpieczeństwa."
+    },
+    "low": {
+      "title": "Drobne uwagi",
+      "body": "Pliki z uwagami: {{n}}. Nic nie wygląda na zagrożenie, ale warto rzucić okiem."
+    },
+    "suspicious": {
+      "title": "Podejrzane pliki — zdecyduj sam",
+      "body": "Pliki wyglądające nietypowo: {{n}}. Nie przeniesiono ich do kwarantanny. Nie uruchamiaj ich, jeśli nie wiesz, czym są."
+    },
+    "malicious": {
+      "title": "Wykryto złośliwy plik",
+      "body": "Pliki przeniesione do kwarantanny: {{n}}. Są odznaczone, więc nie są seedowane ani pobierane ponownie. Pozostałe pliki seedują dalej."
+    },
+    "notScanned": {
+      "title": "Nie przeskanowano w pełni",
+      "body": "Pliki sprawdzone niecałkowicie: {{n}}. Wynik jest niepełny; spróbuj skanować ponownie."
+    },
+    "scanning": {
+      "title": "Skanowanie…",
+      "body": "DeepGuard sprawdza pliki. Wynik pojawi się tutaj po zakończeniu skanu."
+    },
+    "pending": {
+      "title": "Jeszcze nie skanowano",
+      "body": "DeepGuard sprawdza pliki dopiero po ukończeniu pobierania wybranych plików. Częściowe dane nie są oceniane."
+    },
+    "unscanned": {
+      "title": "Jeszcze nie skanowano",
+      "body": "Ten torrent nie ma raportu bezpieczeństwa. Automatyczne skanowanie może być wyłączone; możesz uruchomić skan."
+    }
+  },
+  "reason": {
+    "antivirus_unavailable": "Brak działającego antywirusa.",
+    "antivirus_error": "Antywirus zwrócił błąd.",
+    "blocked_by_admin": "Zasady administratora zablokowały skan.",
+    "defender_unavailable": "Windows Defender jest niedostępny.",
+    "defender_error": "Windows Defender zwrócił błąd.",
+    "removed_by_av": "Plik został zablokowany lub usunięty, zwykle przez antywirusa.",
+    "scan_failed": "Skanowanie nie powiodło się."
+  },
+  "sec": {
+    "dgOff": "DeepGuard jest wyłączony w ustawieniach",
+    "notComplete": "Dostępne po ukończeniu pobierania",
+    "deselected": "Plik odznaczony: nie będzie pobierany ani seedowany.",
+    "openQuarantine": "Otwórz kwarantannę",
+    "scannedAt": "Skanowano {{date}}",
+    "type": "Typ pliku",
+    "typeUnknown": "Nie rozpoznano",
+    "heuristics": "Heurystyki",
+    "archives": "Archiwa",
+    "notArchive": "Nie dotyczy (to nie jest archiwum)",
+    "antivirus": "Antywirus",
+    "noAv": "brak antywirusa",
+    "decision": "Decyzja",
+    "deselect": "Nie pobieraj i nie seeduj tego pliku",
+    "found": "wykrycia: {{n}}",
+    "nothing": "nie wykryto",
+    "partial": "sprawdzono częściowo",
+    "notScanned": "nie przeskanowano",
+    "engines": "Silniki",
+    "neverRun": "Pliki nie są uruchamiane ani otwierane podczas skanowania."
+  },
+  "fileKind": {
+    "pe": "Program Windows (PE)",
+    "elf": "Program Linux (ELF)",
+    "zip": "Archiwum ZIP",
+    "rar": "Archiwum RAR",
+    "sevenZip": "Archiwum 7z",
+    "pdf": "Dokument PDF",
+    "matroska": "Wideo Matroska",
+    "mp4": "Wideo MP4",
+    "avi": "Wideo AVI",
+    "wav": "Dźwięk WAV",
+    "webp": "Obraz WebP",
+    "mp3": "Dźwięk MP3",
+    "flac": "Dźwięk FLAC",
+    "ogg": "Multimedia Ogg",
+    "jpeg": "Obraz JPEG",
+    "png": "Obraz PNG",
+    "gif": "Obraz GIF",
+    "iso9660": "Obraz płyty ISO 9660",
+    "lnk": "Skrót Windows (LNK)",
+    "ole": "Dokument Office/OLE"
+  },
+  "options": {
+    "goal": "Cel seedowania",
+    "global": "Ustawienia globalne",
+    "custom": "Własne dla tego torrenta",
+    "ratio": "Ratio",
+    "minutes": "Czas (min)",
+    "globalBoth": "Ratio {{ratio}} albo {{time}}, co nastąpi pierwsze",
+    "globalRatio": "Ratio {{ratio}}",
+    "globalTime": "Czas seedowania {{time}}",
+    "globalNone": "Bez celu: seeduje bez końca",
+    "hint": "Po osiągnięciu celu torrent przechodzi w stan „Ukończony” i przestaje wysyłać. Wznowienie ręczne seeduje dalej. Puste pole oznacza brak celu danego rodzaju.",
+    "saved": "Zapisano cel seedowania.",
+    "removal": "Usuwanie",
+    "removeFromList": "Usuń z listy…",
+    "removeHint": "Pliki w kwarantannie nigdy nie są usuwane razem z torrentem."
   },
   "add": {
     "title": "Dodaj torrent",
@@ -86,35 +302,194 @@
     "file": "Plik .torrent",
     "magnetLabel": "Link magnet lub info-hash",
     "fileLabel": "Plik torrent",
-    "savePath": "Zapis do",
+    "savePath": "Zapisz do",
     "startPaused": "Dodaj wstrzymany",
-    "useExisting": "Użyj istniejących plików (sprawdź je zamiast nadpisywać)",
+    "useExisting": "Użyj istniejących plików",
+    "useExistingHint": "Jeśli pliki już są w folderze, sprawdzimy je i pobierzemy tylko brakujące lub uszkodzone fragmenty.",
     "submit": "Dodaj",
     "notMagnet": "To nie wygląda na link magnet. Powinien zaczynać się od \"magnet:?\".",
-    "dropHere": "Upuść plik .torrent, aby go dodać",
-    "dropOnlyTorrent": "tu można upuszczać tylko pliki .torrent"
+    "dropHere": "Upuść plik .torrent",
+    "dropOnlyTorrent": "można tu upuszczać tylko pliki .torrent",
+    "magnetHint": "Pliki wybierzesz po pobraniu metadanych, w zakładce Pliki. Do tego czasu nic nie jest zapisywane na dysku.",
+    "noFile": "Nie wybrano pliku",
+    "dropOther": "Upuść plik .torrent na okno albo",
+    "chooseFile": "Wybierz plik…",
+    "filesAfterAdd": "Po dodaniu otworzy się zakładka Pliki, w której wybierzesz pliki do pobrania.",
+    "existsTitle": "Plik już istnieje",
+    "existsBody": "{{path}} już istnieje. Nic nie nadpisano. Zaznacz „Użyj istniejących plików”, aby go sprawdzić i dokończyć, albo wybierz inny folder.",
+    "pasteHint": "Ctrl+V wkleja magnet z dowolnego miejsca okna"
   },
   "remove": {
-    "title": "Usuń torrent",
-    "question": "Usunąć „{{name}}” z listy?",
-    "deleteFiles": "Usuń także pobrane pliki (również istniejące pliki użyte przez „użyj istniejących plików”)",
+    "title": "Usunąć torrent?",
+    "titleMany": "Usunąć torrenty ({{n}})?",
+    "question": "„{{name}}” zniknie z listy.",
+    "questionMany": "Zaznaczone torrenty znikną z listy.",
+    "deleteFiles": "Usuń także pobrane pliki z dysku",
+    "deleteHint": "Usuwamy tylko pliki należące do torrenta. Pliki w kwarantannie i pliki, które istniały wcześniej, zostają.",
     "confirm": "Usuń"
   },
+  "restore": {
+    "title": "Przywrócić plik z kwarantanny?",
+    "malicious": "Ten plik został uznany za złośliwy",
+    "avNote": "Przywrócenie nie zmienia tej oceny. Twój antywirus może go ponownie zablokować lub usunąć — to jego prawo, nie omijamy go.",
+    "file": "Plik",
+    "target": "Wróci do",
+    "seedNote": "Plik zostanie z powrotem zaznaczony w torrencie, więc będzie też wysyłany innym. Nie otwieraj go, jeśli nie masz pewności, czym jest.",
+    "ack": "Rozumiem ryzyko i chcę przywrócić ten plik",
+    "keep": "Zostaw w kwarantannie",
+    "confirm": "Przywróć plik"
+  },
+  "queue": {
+    "lead": "Kolejność decyduje, które torrenty dostaną wolny slot jako pierwsze.",
+    "maxActiveDownloads": "Aktywne pobierania",
+    "maxActiveSeeds": "Aktywne seedy",
+    "maxActiveDownloadsLabel": "Maks. aktywnych pobierań",
+    "maxActiveSeedsLabel": "Maks. aktywnych seedów",
+    "max": "Maksymalnie",
+    "zeroUnlimited": "0 = bez limitu",
+    "slotCol": "Slot",
+    "move": "Przesuń",
+    "top": "Na początek",
+    "up": "W górę",
+    "down": "W dół",
+    "bottom": "Na koniec",
+    "topFull": "Na początek kolejki",
+    "bottomFull": "Na koniec kolejki",
+    "empty": "Kolejka jest pusta.",
+    "hint": "Ukończone torrenty nie są w kolejce. Klawiatura: zaznacz wiersz na liście torrentów i użyj Alt+↑ / Alt+↓.",
+    "slot": {
+      "downloading": "Używa slotu pobierania",
+      "seeding": "Używa slotu seeda",
+      "queued": "Czeka na slot",
+      "paused": "Wstrzymany: nie zajmuje slotu",
+      "error": "Błąd: nie zajmuje slotu",
+      "checking": "Sprawdzanie: nie zajmuje slotu"
+    }
+  },
+  "quarantine": {
+    "count": "W kwarantannie: {{n}}",
+    "lead1": "Pliki uznane za złośliwe są przenoszone tutaj, nigdy usuwane. Leżą bez rozszerzenia w",
+    "lead2": ", więc nie da się ich przypadkowo uruchomić. Torrent ich nie seeduje i nie pobiera ponownie.",
+    "file": "Plik",
+    "torrent": "Torrent",
+    "reason": "Powód",
+    "date": "Data",
+    "actions": "Akcje",
+    "removed": "(torrent usunięty)",
+    "noReport": "Torrent usunięto; raport niedostępny",
+    "report": "Raport",
+    "restore": "Przywróć…",
+    "empty": "Kwarantanna jest pusta."
+  },
   "settings": {
-    "title": "Ustawienia",
+    "autosave": "Zmiany zapisują się od razu",
+    "sections": "Sekcje ustawień",
+    "sec": {
+      "general": "Ogólne",
+      "speed": "Prędkość",
+      "seeding": "Seedowanie",
+      "queue": "Kolejka",
+      "network": "Sieć",
+      "deepguard": "DeepGuard"
+    },
+    "restartTitle": "Wymagane ponowne uruchomienie",
+    "restartBody": "Zmiany sieci zadziałają po ponownym uruchomieniu LocalTorrent. Uruchom ponownie aplikację.",
     "language": "Język",
     "theme": "Motyw",
     "system": "Systemowy",
     "light": "Jasny",
     "dark": "Ciemny",
-    "downloadDir": "Folder pobierania",
-    "network": "Sieć",
-    "nextStart": "Te ustawienia działają od następnego uruchomienia.",
+    "downloadDir": "Domyślny folder pobierania",
+    "downloadDirHint": "Dotyczy nowych torrentów. Istniejące zostają w swoich folderach.",
+    "speedTitle": "Limity prędkości",
+    "speedHint": "Działają od razu, dla wszystkich torrentów razem.",
+    "down": "Pobieranie",
+    "up": "Wysyłanie",
+    "noLimit": "Bez limitu",
+    "seedTitle": "Cele seedowania",
+    "seedHint": "Gdy torrent osiągnie którykolwiek włączony cel, przestaje wysyłać i przechodzi w stan „Ukończony”. Każdy torrent może mieć własne cele (Szczegóły → Opcje).",
+    "ratioLabel": "Docelowe ratio",
+    "minutesLabel": "Czas seedowania w minutach",
+    "seedForever": "Bez żadnego celu torrenty seedują bez końca.",
+    "queueHint": "Torrenty ponad limit czekają w stanie „W kolejce”. Kolejność zmienisz w widoku Kolejka. 0 = bez limitu.",
     "listenPort": "Port nasłuchu",
-    "dht": "DHT (szukanie peerów bez trackerów)",
-    "upnp": "Przekierowanie portu UPnP",
-    "saveNetwork": "Zapisz ustawienia sieci",
-    "restartRequired": "Zapisano. Uruchom LocalTorrent ponownie, aby zastosować."
+    "nextStart": "Ustawienia w tej sekcji działają po ponownym uruchomieniu."
+  },
+  "net": {
+    "title": "Interfejs sieciowy (VPN)",
+    "unbound": "Bez przypięcia",
+    "unboundHint": "Ruch może wyjść dowolnym interfejsem, także poza VPN.",
+    "down": "Interfejs {{name}} niedostępny — transfery wstrzymane",
+    "downHint": "Nic nie zostanie wysłane innym interfejsem.",
+    "up": "Przypięto do {{name}} ({{address}})",
+    "upHint": "Cały ruch BitTorrent (peery, DHT, trackery) wychodzi tylko przez ten adres.",
+    "bind": "Przypnij ruch do interfejsu",
+    "any": "Brak — dowolny interfejs",
+    "disconnected": "(rozłączony)",
+    "bindHint": "Lista z systemu. Gdy interfejs zniknie, wszystko zostanie wstrzymane (kill switch). Zadziała po ponownym uruchomieniu.",
+    "autoResume": "Wznawiaj automatycznie po powrocie interfejsu",
+    "autoResumeHint": "Wyłączone: po powrocie interfejsu torrenty zostają wstrzymane do ręcznego wznowienia.",
+    "limits": "Ograniczenia",
+    "limitsBody": "Zapytania DNS o nazwy trackerów idą przez systemowy resolver i mogą ominąć VPN (tak samo jak w qBittorrent).\nPrzypięcie wyłącza UPnP i wykrywanie peerów w sieci lokalnej (LSD).",
+    "connections": "Połączenia",
+    "dhtHint": "Wyszukiwanie peerów bez trackera.",
+    "upnpHint": "Automatyczne przekierowanie portu w routerze.",
+    "upnpBound": "Niedostępne przy przypięciu do interfejsu."
+  },
+  "dgset": {
+    "enabled": "DeepGuard",
+    "enabledHint": "Typ pliku, heurystyki, archiwa i reguły YARA. Pliki nigdy nie są uruchamiane.",
+    "autoScan": "Skanuj torrenty po ukończeniu",
+    "autoScanHint": "Wyłączone: skan uruchamia tylko „Skanuj ponownie”.",
+    "av": "Używaj zainstalowanego antywirusa",
+    "avFound": "Wykryto: {{name}}. Gdy AMSI nie działa, użyjemy Windows Defender (MpCmdRun), jeśli jest aktywny.",
+    "avNone": "Nie wykryto działającego antywirusa.",
+    "meaningTitle": "Co znaczą wyniki",
+    "meaning": "„Nie znaleziono znanych zagrożeń” nie oznacza, że plik jest bezpieczny. Złośliwe pliki trafiają do kwarantanny, podejrzane są tylko oznaczane. LocalTorrent nigdy nie wyłącza ani nie omija Twojego antywirusa."
+  },
+  "banner": {
+    "netSettings": "Ustawienia sieci",
+    "autoResume": "Wznowią się automatycznie, gdy interfejs wróci.",
+    "manualResume": "Po powrocie interfejsu wznów torrenty ręcznie.",
+    "pathMissing": "Brak folderu {{path}}.",
+    "pathMissingBody": "Zatrzymane torrenty: {{n}}. Podłącz dysk ponownie, a potem wznów."
+  },
+  "notice": {
+    "network.interface_down": "Interfejs {{interface}} jest niedostępny. Wszystkie transfery wstrzymano (kill switch).",
+    "network.interface_up": "Interfejs {{interface}} znów działa. Transfery są kontynuowane.",
+    "network.bind_failed": "Nie można użyć interfejsu sieciowego {{interface}}.",
+    "storage.path_missing": "Brak folderu {{path}}. Podłącz dysk ponownie, a potem wznów torrent."
+  },
+  "empty": {
+    "noMatch": "Brak pasujących torrentów",
+    "noMatchQuery": "Filtr „{{filter}}” i wyszukiwanie „{{query}}” nie zwracają wyników.",
+    "noMatchFilter": "Filtr „{{filter}}” nie zwraca wyników.",
+    "showAll": "Pokaż wszystkie",
+    "title": "Nic tu jeszcze nie ma",
+    "body": "Wklej link magnet albo upuść plik .torrent w dowolnym miejscu okna.",
+    "hint": "Skrót: Ctrl+N. Pliki trafią do {{dir}}."
+  },
+  "status": {
+    "label": "Pasek stanu",
+    "downTotal": "Łącznie pobieranie",
+    "upTotal": "Łącznie wysyłanie",
+    "limit": "limit {{v}}/s",
+    "anyIface": "Dowolny interfejs",
+    "bound": "Przypięto: {{name}} {{address}}",
+    "down": "{{name}} niedostępny — transfery wstrzymane",
+    "dgOff": "DeepGuard wyłączony",
+    "dgOn": "DeepGuard aktywny · {{av}}",
+    "noAv": "bez antywirusa",
+    "moreNotices": "Więcej powiadomień: {{n}}",
+    "dhtOn": "DHT włączone",
+    "dhtOff": "DHT wyłączone",
+    "port": "port {{port}}"
+  },
+  "toast": {
+    "copied": "Skopiowano info-hash.",
+    "rescan": "Rozpoczęto skanowanie.",
+    "removed": "Usunięto z listy.",
+    "restored": "Przywrócono plik. Ocena „złośliwy” pozostaje w raporcie."
   },
   "errors": {
     "input.invalid": "Nieprawidłowa wartość pola {{field}}: {{reason}}",

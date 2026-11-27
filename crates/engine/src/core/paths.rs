@@ -242,7 +242,7 @@ impl Layout {
 }
 
 /// Symlink, or any reparse point (junction, mount point) on Windows.
-fn is_link(m: &std::fs::Metadata) -> bool {
+pub(super) fn is_link(m: &std::fs::Metadata) -> bool {
     // On Windows std reports name-surrogate reparse points (symlinks, junctions) as symlinks, but
     // not cloud placeholders (OneDrive), which must not be treated as an escape.
     m.file_type().is_symlink()

@@ -37,6 +37,9 @@ pub struct TorrentSummary {
     /// Verdict of the last DeepGuard scan; `None` = never scanned. `noFindings` means "no
     /// known threats found", never "safe" (§9).
     pub verdict: Option<Verdict>,
+    /// The last scan did not cover everything (see `TorrentSecurity.partial`); `false` when
+    /// never scanned.
+    pub scan_partial: bool,
     /// 0-based position in the one queue shared by downloads and seeds (§4 Queued).
     pub queue_position: u32,
     /// Lifetime uploaded / downloaded (torrent size when nothing was downloaded).
@@ -105,6 +108,8 @@ pub enum EventKind {
     ScanFinished {
         id: TorrentId,
         verdict: Verdict,
+        /// Same as `TorrentSummary.scan_partial` after this scan.
+        partial: bool,
     },
     /// A file with a Malicious verdict was moved to quarantine (never deleted).
     Quarantined {

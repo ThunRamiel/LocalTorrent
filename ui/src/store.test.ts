@@ -4,11 +4,11 @@ import { initialState, reducer, type EngineState } from "./store";
 
 const t = (id: string): TorrentSummary => ({
   id, name: id, state: { kind: "downloading" }, savePath: "C:\d", totalBytes: 100,
-  progressBytes: 0, downBps: 0, upBps: 0, peers: 0, etaSecs: null,
+  progressBytes: 0, downBps: 0, upBps: 0, peers: 0, etaSecs: null, scanning: false, verdict: null, queuePosition: 0, ratio: 0,
 });
 const tick = (seq: number, progressBytes: number): EngineEvent => ({
   seq, type: "statsTick", full: false,
-  torrents: [{ id: "a", totalBytes: 100, progressBytes, downBps: 1, upBps: 0, peers: 1, etaSecs: 5 }],
+  torrents: [{ id: "a", totalBytes: 100, progressBytes, downBps: 1, upBps: 0, peers: 1, etaSecs: 5, ratio: 0.5 }],
   session: { downBps: 1, upBps: 0 },
 });
 const ev = (s: EngineState, event: EngineEvent) => reducer(s, { type: "event", event });
@@ -21,7 +21,7 @@ describe("event reducer", () => {
     s = reducer(s, { type: "snapshot", snapshot: { seq: 10, torrents: [t("a")] } });
     expect(s.seq).toBe(11);
     expect(s.torrents[0].progressBytes).toBe(50);
-    expect(s.history.down).toEqual([1]);
+    expect(s.torrents[0].ratio).toBe(0.5);
   });
 
   it("applies in-order events and drops old ones", () => {
@@ -60,5 +60,35 @@ describe("event reducer", () => {
   it("ignores a stale snapshot from an overlapping reload", () => {
     const s = reducer(loaded(20), { type: "snapshot", snapshot: { seq: 15, torrents: [] } });
     expect(s.torrents).toHaveLength(1);
+  });
+
+  it("tracks scans and refreshes security/quarantine on their events", () => {
+    let s = ev(loaded(), { seq: 11, type: "scanStarted", id: "a" });
+    expect(s.torrents[0].scanning).toBe(true);
+    s = ev(s, { seq: 12, type: "quarantined", id: "a", quarantineId: 3, file: "D:/x.exe" });
+    s = ev(s, { seq: 13, type: "scanFinished", id: "a", verdict: { kind: "malicious" } });
+    expect(s.torrents[0]).toMatchObject({ scanning: false, verdict: { kind: "malicious" } });
+    expect(s.security).toEqual({ id: "a", seq: 13 });
+    expect(s.quarantineTick).toBe(2);
+  });
+
+  it("keeps notice params; interface up replaces down; identical notices are not stacked", () => {
+    const notice = (seq: number, code: string, params: Record<string, string> = {}): EngineEvent =>
+      ({ seq, type: "notice", level: "error", code, params });
+    let s = ev(loaded(), notice(11, "network.interface_down", { interface: "NordLynx" }));
+    s = ev(s, notice(12, "storage.disk_full"));
+    s = ev(s, notice(13, "storage.disk_full"));
+    expect(s.notices.map((n) => n.code)).toEqual(["network.interface_down", "storage.disk_full"]);
+    expect(s.notices[0].params).toEqual({ interface: "NordLynx" });
+    s = ev(s, notice(14, "network.interface_up", { interface: "NordLynx" }));
+    expect(s.notices.map((n) => n.code)).toEqual(["storage.disk_full", "network.interface_up"]);
+    s = reducer(s, { type: "dismissNotice", key: s.notices[0].key });
+    expect(s.notices.map((n) => n.code)).toEqual(["network.interface_up"]);
+  });
+
+  it("reload action asks for a fresh snapshot (queue moves emit no event)", () => {
+    const s = reducer(loaded(), { type: "reload" });
+    expect(s.seq).toBeNull();
+    expect(s.reloads).toBe(1);
   });
 });

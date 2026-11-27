@@ -52,7 +52,7 @@ async fn scan_finished(ev: &Mutex<Vec<EngineEvent>>, id: &TorrentId, n: usize) -
             .unwrap()
             .iter()
             .filter_map(|e| match &e.kind {
-                EventKind::ScanFinished { id: i, verdict } if i == id => Some(*verdict),
+                EventKind::ScanFinished { id: i, verdict, .. } if i == id => Some(*verdict),
                 _ => None,
             })
             .collect();
@@ -191,6 +191,8 @@ async fn malicious_file_is_quarantined_persisted_and_restorable() {
     assert!(selected(&e, &id, "good.bin"));
     let sm = wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;
     assert_eq!((sm.scanning, sm.verdict), (false, Some(Verdict::Malicious)));
+    // Every layer of the fake scanner ran fully.
+    assert!(!sm.scan_partial && !e.security_report(&id).unwrap().partial);
     assert_eq!(
         std::fs::read(save.join("payload").join("good.bin")).unwrap(),
         good
@@ -280,6 +282,9 @@ async fn real_scanner_flags_without_quarantine_and_rescan_follows_settings() {
     assert!(matches!(clip.antivirus, LayerStatus::NotScanned { .. }));
     s.assert_same_files(&save);
     assert_eq!(summary(&e, &id).verdict, Some(Verdict::Suspicious));
+    // Antivirus off: the scan is partial, in the list and in the report (QA E8 m2).
+    assert!(summary(&e, &id).scan_partial);
+    assert!(e.security_report(&id).unwrap().partial);
     let ns = e.network_status();
     assert!(ns.online && ns.bind_interface.is_none() && ns.bound_address.is_none());
     // Antivirus off in test settings: reported as none, without probing AMSI.
@@ -301,5 +306,252 @@ async fn real_scanner_flags_without_quarantine_and_rescan_follows_settings() {
     assert!(upd.restart_required.is_empty());
     assert!(!e.settings().deepguard.enabled);
     assert_eq!(e.rescan(&id).await.unwrap_err().code(), "input.invalid");
+    e.shutdown().await.unwrap();
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn slow(inner: ScanHook, ms: Arc<AtomicU64>) -> ScanHook {
+    ScanHook(Arc::new(move |req| {
+        std::thread::sleep(Duration::from_millis(ms.load(Ordering::SeqCst)));
+        (inner.0)(req)
+    }))
+}
+
+struct Q {
+    s: Seeder,
+    _root: TempDir,
+    data_dir: std::path::PathBuf,
+    save: std::path::PathBuf,
+    e: Arc<Engine>,
+    ev: Arc<Mutex<Vec<EngineEvent>>>,
+    id: TorrentId,
+    cfg: engine::api::EngineConfig,
+}
+
+/// A torrent whose `bad.bin` files were quarantined by the first scan.
+async fn quarantined_engine(files: &[(&str, Vec<u8>)]) -> Q {
+    let s = seeder_with(files, 16_384, None).await;
+    let (root, data_dir, save) = dirs();
+    let mut cfg = config(&data_dir, &save, vec![s.addr]);
+    cfg.scanner = Some(fake_scanner());
+    let e = Engine::start(cfg.clone()).await.unwrap();
+    let ev = record(&e);
+    let id = e
+        .add(
+            AddSource::TorrentFile(s.torrent.clone()),
+            opts(&save, vec![s.addr]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan_finished(&ev, &id, 1).await, Verdict::Malicious);
+    Q {
+        s,
+        _root: root,
+        data_dir,
+        save,
+        e,
+        ev,
+        id,
+        cfg,
+    }
+}
+
+/// QA E8 M1: a selection that grew (and was being scanned at shutdown) is scanned after a
+/// restart; the old "no findings" verdict of the smaller selection is not kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_selection_is_scanned_after_restart() {
+    let s = seeder_with(
+        &[
+            ("good.bin", data(100_000, 1)),
+            ("bad.bin", data(200_000, 2)),
+        ],
+        16_384,
+        None,
+    )
+    .await;
+    let (_root, data_dir, save) = dirs();
+    let mut cfg = config(&data_dir, &save, vec![]);
+    let ms = Arc::new(AtomicU64::new(0));
+    cfg.scanner = Some(slow(fake_scanner(), ms.clone()));
+    let e = Engine::start(cfg.clone()).await.unwrap();
+    let ev = record(&e);
+    let paused = engine::api::AddOptions {
+        paused: true,
+        ..opts(&save, vec![s.addr])
+    };
+    let id0 = e
+        .add(AddSource::TorrentFile(s.torrent.clone()), paused)
+        .await
+        .unwrap();
+    let files = e.details(&id0).unwrap().files.unwrap();
+    let gi = files
+        .iter()
+        .position(|f| f.path.ends_with("good.bin"))
+        .unwrap() as u32;
+    e.remove(&id0, true).await.unwrap();
+    let only_good = engine::api::AddOptions {
+        files: Some(vec![gi]),
+        ..opts(&save, vec![s.addr])
+    };
+    let id = e
+        .add(AddSource::TorrentFile(s.torrent.clone()), only_good)
+        .await
+        .unwrap();
+    assert_eq!(scan_finished(&ev, &id, 1).await, Verdict::NoFindings);
+    ms.store(30_000, Ordering::SeqCst);
+    e.set_file_selection(&id, vec![0, 1]).await.unwrap();
+    let start = Instant::now();
+    while count(&ev, |k| matches!(k, EventKind::ScanStarted { .. })) < 2 {
+        assert!(start.elapsed() < WAIT, "no second scan started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    e.shutdown().await.unwrap();
+    drop(e);
+
+    cfg.scanner = Some(fake_scanner());
+    let e = Engine::start(cfg).await.unwrap();
+    let ev = record(&e);
+    assert_eq!(scan_finished(&ev, &id, 1).await, Verdict::Malicious);
+    let r = e.security_report(&id).unwrap().report.unwrap();
+    assert_eq!(r.files.len(), 2);
+    assert!(!selected(&e, &id, "bad.bin"));
+    e.shutdown().await.unwrap();
+}
+
+/// QA E8: a download that ends straight in Completed (seeding goal 0) or Queued (no seed slot)
+/// is scanned too, not only one that passes through Seeding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_ending_in_completed_or_queued_is_scanned() {
+    for mode in ["completed", "queued"] {
+        let s1 = seeder_with(&[("a.bin", data(100_000, 7))], 16_384, None).await;
+        let s = seeder_with(&[("bad.bin", data(200_000, 2))], 16_384, None).await;
+        let (_root, data_dir, save) = dirs();
+        let mut cfg = config(&data_dir, &save, vec![]);
+        match mode {
+            "completed" => cfg.settings.seeding.ratio = Some(0.0),
+            _ => cfg.settings.queue.max_active_seeds = 1,
+        }
+        cfg.scanner = Some(fake_scanner());
+        let e = Engine::start(cfg).await.unwrap();
+        let ev = record(&e);
+        if mode == "queued" {
+            let id1 = e
+                .add(
+                    AddSource::TorrentFile(s1.torrent.clone()),
+                    opts(&save, vec![s1.addr]),
+                )
+                .await
+                .unwrap();
+            scan_finished(&ev, &id1, 1).await;
+        }
+        let id = e
+            .add(
+                AddSource::TorrentFile(s.torrent.clone()),
+                opts(&save, vec![s.addr]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            scan_finished(&ev, &id, 1).await,
+            Verdict::Malicious,
+            "{mode}"
+        );
+        assert_eq!(e.list_quarantine().unwrap().len(), 1, "{mode}");
+        e.shutdown().await.unwrap();
+    }
+}
+
+/// QA E8 M2: quarantine restore works after the torrent was removed, with or without its files
+/// (librqbit's placeholder of the quarantined file goes with the torrent).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_after_remove() {
+    for delete_files in [false, true] {
+        let good = data(100_000, 1);
+        let bad = data(200_000, 2);
+        let Q {
+            e, id, save, s: _s, ..
+        } = quarantined_engine(&[("good.bin", good.clone()), ("bad.bin", bad.clone())]).await;
+        wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;
+        e.remove(&id, delete_files).await.unwrap();
+        let good_path = save.join("payload").join("good.bin");
+        assert_eq!(
+            good_path.exists(),
+            !delete_files,
+            "only the placeholder goes"
+        );
+        let q = e.list_quarantine().unwrap();
+        assert_eq!(q.len(), 1, "quarantine survives removal");
+        e.quarantine_restore(q[0].id).await.unwrap();
+        assert_eq!(
+            std::fs::read(save.join("payload").join("bad.bin")).unwrap(),
+            bad
+        );
+        if !delete_files {
+            assert_eq!(std::fs::read(&good_path).unwrap(), good);
+        }
+        e.shutdown().await.unwrap();
+    }
+}
+
+/// QA E8 m1: with every file quarantined, resume is refused instead of "seeding" nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_with_every_file_quarantined_is_refused() {
+    let Q { e, id, s: _s, .. } = quarantined_engine(&[
+        ("bad.bin", data(200_000, 2)),
+        ("sub/bad.bin", data(50_000, 3)),
+    ])
+    .await;
+    assert_eq!(e.list_quarantine().unwrap().len(), 2);
+    let err = e.resume(&id).await.unwrap_err();
+    assert_eq!(err.code(), "input.invalid");
+    assert!(err.to_string().contains("quarantined"), "{err}");
+    assert_eq!(summary(&e, &id).state, TorrentState::Paused);
+    e.shutdown().await.unwrap();
+}
+
+/// QA E8 M3: a quarantine move interrupted by a crash is repaired at the next start, and the
+/// file never becomes selected again (its deselection is persisted before the move).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_quarantine_move_is_repaired_at_start() {
+    let bad = data(200_000, 2);
+    let Q {
+        mut e,
+        id,
+        save,
+        data_dir,
+        cfg,
+        ev,
+        s: _s,
+        ..
+    } = quarantined_engine(&[("good.bin", data(100_000, 1)), ("bad.bin", bad.clone())]).await;
+    wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;
+    let qid = e.list_quarantine().unwrap()[0].id;
+    let (orig, stored) = (
+        save.join("payload").join("bad.bin"),
+        data_dir.join("quarantine").join(qid.to_string()),
+    );
+    assert_eq!(
+        count(&ev, |k| matches!(k, EventKind::Quarantined { .. })),
+        1
+    );
+    // copied: crash after the verified copy, before the source was deleted.
+    // partial: crash in the middle of the copy (partial stored file, source intact).
+    for case in ["copied", "partial"] {
+        e.shutdown().await.unwrap();
+        drop(e);
+        std::fs::write(&orig, &bad).unwrap();
+        if case == "partial" {
+            std::fs::write(&stored, &bad[..1000]).unwrap();
+        }
+        e = Engine::start(cfg.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), bad, "{case}");
+        assert!(std::fs::read(&orig).map_or(true, |b| b != bad), "{case}");
+        assert!(!selected(&e, &id, "bad.bin"), "{case}");
+        assert_eq!(e.list_quarantine().unwrap().len(), 1, "{case}");
+        wait_for(&e, &id, WAIT, state_is(TorrentState::Seeding)).await;
+    }
+    e.quarantine_restore(qid).await.unwrap();
+    assert_eq!(std::fs::read(&orig).unwrap(), bad);
     e.shutdown().await.unwrap();
 }

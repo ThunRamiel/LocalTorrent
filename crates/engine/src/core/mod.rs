@@ -175,6 +175,8 @@ struct Entry {
     scan_task: Option<JoinHandle<()>>,
     /// Verdict of the last scan; `None` = never scanned.
     verdict: Option<Verdict>,
+    /// The last scan did not cover everything (`deepguard::partial_scan`).
+    scan_partial: bool,
 }
 
 impl Entry {
@@ -202,6 +204,7 @@ impl Entry {
             last_stats: None,
             scan_task: None,
             verdict: None,
+            scan_partial: false,
         }
     }
 
@@ -379,6 +382,8 @@ impl Engine {
             bound_ip: Mutex::new(bound_ip),
             scan_slots: Arc::new(tokio::sync::Semaphore::new(security::SCAN_SLOTS)),
         });
+        // Before any torrent is back in librqbit, which would reopen the files.
+        engine.reconcile_quarantine().await;
         let mut next_pos = 0;
         for mut t in stored {
             // Rows from before E7 have no position: keep their (added_at) order.
@@ -420,7 +425,9 @@ impl Engine {
         e.transfer.total_up = t.uploaded;
         e.transfer.total_down = t.downloaded;
         e.transfer.seeding_ms = t.seeding_secs.saturating_mul(1000);
-        e.verdict = self.stored_verdict(&t.id);
+        // A scan due because the stored rows miss a selected file starts on the first finished
+        // state (`on_transition`), so a stale verdict is never final.
+        (e.verdict, e.scan_partial) = self.stored_verdict(&t.id);
         let id = t.id.clone();
         let mut install = false;
         match t.metainfo {
@@ -1051,6 +1058,14 @@ impl Engine {
                 .torrents
                 .get_mut(id)
                 .ok_or_else(|| EngineError::NotFound(id.clone()))?;
+            // Only quarantine empties the selection (`set_file_selection` refuses it); running
+            // it would "seed" nothing.
+            if e.opts.files.as_ref().is_some_and(|s| s.is_empty()) {
+                return Err(invalid(
+                    "files",
+                    "all files are quarantined; restore one first",
+                ));
+            }
             if e.paused || e.completed {
                 self.with_store(|s| s.set_desired_state(id, DesiredState::Running))?;
                 e.paused = false;
@@ -1146,6 +1161,9 @@ impl Engine {
             self.emit(&mut g, EventKind::TorrentRemoved { id: id.clone() });
             e
         };
+        if !delete_files && let Some(e) = &entry {
+            self.drop_quarantine_placeholders(id, e);
+        }
         // Only files a successful add created (or adopted via use_existing_files) are ours.
         let failed = match (
             delete_files,
@@ -1963,6 +1981,7 @@ fn summary(id: &TorrentId, e: &Entry, obs: &Observed) -> TorrentSummary {
         peers: live.map_or(0, |l| l.snapshot.peer_stats.live),
         scanning: e.scan_task.is_some(),
         verdict: e.verdict,
+        scan_partial: e.scan_partial,
         queue_position: e.queue_pos,
         ratio: queue::ratio(e.transfer.total_up, e.transfer.total_down, total_bytes),
         eta_secs: (obs.state == TorrentState::Downloading && down_bps > 0)

@@ -102,6 +102,16 @@ pub enum Verdict {
     },
 }
 
+/// True when any layer of any file did not run over everything (antivirus missing, big file
+/// read in part, archive limits, RAR/7z not inspected, ...): "no findings" then covers less.
+pub fn partial_scan(files: &[FileReport]) -> bool {
+    files.iter().any(|f| {
+        [&f.antivirus, &f.yara, &f.heuristics]
+            .iter()
+            .any(|l| **l != LayerStatus::Scanned)
+    })
+}
+
 impl Verdict {
     /// Torrent verdict = worst file verdict. NotScanned ranks above NoFindings so an
     /// unscanned file is never hidden behind "no known threats found".
@@ -406,6 +416,9 @@ impl Scanner {
             let a = archive::scan_zip(file, name, &self.opts.archive, media_like);
             findings.extend(a.findings);
             notes.extend(a.incomplete);
+        }
+        if matches!(kind, Some(FileKind::Rar | FileKind::SevenZip)) {
+            notes.push("archive contents were not inspected (RAR/7z)".into());
         }
         if !notes.is_empty() {
             report.yara = LayerStatus::Partial {

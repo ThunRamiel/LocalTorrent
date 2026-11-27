@@ -30,3 +30,13 @@ export function formatEta(secs: number, lang: string): string {
 }
 
 export const formatCount = (n: number, lang: string) => new Intl.NumberFormat(lang).format(n);
+
+export const formatRatio = (n: number, lang: string, digits = 2) =>
+  new Intl.NumberFormat(lang, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(n);
+
+/** Unix seconds → local date and time. */
+export const formatDate = (unixSecs: number, lang: string) =>
+  new Intl.DateTimeFormat(lang, { dateStyle: "short", timeStyle: "short" }).format(new Date(unixSecs * 1000));
+
+/** "abcd1234…ef01" */
+export const shortHash = (h: string) => `${h.slice(0, 8)}…${h.slice(-4)}`;
