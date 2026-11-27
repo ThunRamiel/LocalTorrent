@@ -85,10 +85,11 @@ pub enum NetworkError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecurityError {
-    #[error("Windows Defender is unavailable")]
-    DefenderUnavailable,
-    #[error("Windows Defender scan error: {0}")]
-    DefenderError(String),
+    /// No usable antivirus: no AMSI provider and no running Defender (MpCmdRun fallback).
+    #[error("no antivirus is available")]
+    AntivirusUnavailable,
+    #[error("antivirus scan error: {0}")]
+    AntivirusError(String),
     #[error("scan failed: {0}")]
     ScanFailed(String),
 }
@@ -113,8 +114,8 @@ pub const ALL_CODES: &[&str] = &[
     "network.bind_failed",
     "network.bind_not_supported",
     "network.interface_down",
-    "security.defender_unavailable",
-    "security.defender_error",
+    "security.antivirus_unavailable",
+    "security.antivirus_error",
     "security.scan_failed",
     "internal",
 ];
@@ -149,8 +150,8 @@ impl EngineError {
                 NetworkError::InterfaceDown => "network.interface_down",
             },
             E::Security(s) => match s {
-                SecurityError::DefenderUnavailable => "security.defender_unavailable",
-                SecurityError::DefenderError(_) => "security.defender_error",
+                SecurityError::AntivirusUnavailable => "security.antivirus_unavailable",
+                SecurityError::AntivirusError(_) => "security.antivirus_error",
                 SecurityError::ScanFailed(_) => "security.scan_failed",
             },
             E::Internal(_) => "internal",
@@ -158,7 +159,7 @@ impl EngineError {
     }
 
     /// Parameters the UI interpolates into the translated message.
-    fn params(&self) -> BTreeMap<&'static str, String> {
+    pub fn params(&self) -> BTreeMap<&'static str, String> {
         let mut p = BTreeMap::new();
         match self {
             Self::InvalidInput { field, reason } => {
@@ -168,7 +169,7 @@ impl EngineError {
             Self::NotFound(id) | Self::AlreadyExists(id) => {
                 p.insert("id", id.to_string());
             }
-            Self::Storage(StorageError::FileExists(path)) => {
+            Self::Storage(StorageError::FileExists(path) | StorageError::PathMissing(path)) => {
                 p.insert("path", path.display().to_string());
             }
             Self::Storage(StorageError::PartialDelete(files)) => {
@@ -229,8 +230,8 @@ mod tests {
             NetworkError::BindFailed("a".into()).into(),
             NetworkError::BindNotSupported.into(),
             NetworkError::InterfaceDown.into(),
-            SecurityError::DefenderUnavailable.into(),
-            SecurityError::DefenderError("a".into()).into(),
+            SecurityError::AntivirusUnavailable.into(),
+            SecurityError::AntivirusError("a".into()).into(),
             SecurityError::ScanFailed("a".into()).into(),
             EngineError::Internal("a".into()),
         ]

@@ -136,8 +136,8 @@
     "network.bind_not_supported": "Binding to a network interface is not supported on this system.",
     "network.interface_down": "The selected network interface is down. Transfers are paused.",
     "network.interface_up": "The selected network interface is back. Transfers continue.",
-    "security.defender_unavailable": "Windows Defender is not available.",
-    "security.defender_error": "Windows Defender could not scan this file.",
+    "security.antivirus_unavailable": "No antivirus is available to scan files.",
+    "security.antivirus_error": "The antivirus could not scan this file.",
     "security.scan_failed": "The security scan failed.",
     "internal": "Unexpected error. Details are in the log."
   }

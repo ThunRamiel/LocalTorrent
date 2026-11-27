@@ -14,9 +14,16 @@ pub use error::{
 pub use event::{EngineEvent, EventKind, SessionRates, StatsEntry, TorrentState, TorrentSummary};
 pub use ids::{FileIndex, QuarantineId, TorrentId};
 pub use settings::{
-    Language, Limits, Network, Queue, Seeding, Settings, SettingsPatch, SettingsUpdate, Theme,
+    Deepguard, Language, Limits, Network, Queue, Seeding, Settings, SettingsPatch, SettingsUpdate,
+    Theme,
 };
 pub use torrent::{
-    AddOptions, AddSource, BindResolver, EngineConfig, FileEntry, NetInterface, PeerInfo,
-    TorrentDetails, TorrentOptions,
+    AddOptions, AddSource, BindResolver, EngineConfig, FileEntry, NetInterface, NetworkStatus,
+    PeerInfo, QuarantineEntry, ScanFn, ScanHook, TorrentDetails, TorrentOptions, TorrentSecurity,
+};
+// DeepGuard report types (§9) are plain data defined next to the scanner; re-exported so
+// adapters and the UI contract see them as `api` types.
+pub use crate::deepguard::{
+    EngineInfo, FileKind, FileReport, Finding, Layer, LayerStatus, NotScannedReason, ScanRequest,
+    SecurityReport, Severity, Verdict,
 };

@@ -53,12 +53,26 @@ pub async fn seeder(
     piece_len: u32,
     upload_bps: Option<u32>,
 ) -> Seeder {
+    let contents: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (rel, len))| (*rel, data(*len, seed * 1000 + i as u64)))
+        .collect();
+    seeder_with(&contents, piece_len, upload_bps).await
+}
+
+/// Like `seeder`, with given file contents.
+pub async fn seeder_with(
+    files: &[(&str, Vec<u8>)],
+    piece_len: u32,
+    upload_bps: Option<u32>,
+) -> Seeder {
     let dir = TempDir::with_prefix("lt-seed").unwrap();
     let payload = dir.path().join("payload");
-    for (i, (rel, len)) in files.iter().enumerate() {
+    for (rel, bytes) in files {
         let p = payload.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, data(*len, seed * 1000 + i as u64)).unwrap();
+        std::fs::write(p, bytes).unwrap();
     }
     let created = create_torrent(
         &payload,
@@ -114,7 +128,10 @@ pub async fn seeder(
         session,
         dir,
         payload,
-        files: files.iter().map(|(r, l)| (r.to_string(), *l)).collect(),
+        files: files
+            .iter()
+            .map(|(r, b)| (r.to_string(), b.len()))
+            .collect(),
         addr,
         torrent,
         id,
@@ -142,6 +159,8 @@ pub fn config(data_dir: &Path, download_dir: &Path, peers: Vec<SocketAddr>) -> E
     settings.listen_port = 0;
     settings.dht = false;
     settings.upnp = false;
+    // Never hand test files to the installed antivirus (Norton sandboxes test binaries).
+    settings.deepguard.use_antivirus = false;
     let mut cfg = EngineConfig::new(data_dir.to_path_buf(), settings);
     cfg.listen_ip = Ipv4Addr::LOCALHOST.into();
     cfg.local_discovery = false;

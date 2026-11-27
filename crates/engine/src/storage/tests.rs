@@ -466,3 +466,99 @@ fn second_open_of_the_same_db_is_refused_until_closed() {
     drop(s);
     assert_eq!(Store::open(&path).unwrap().torrents().unwrap().len(), 1);
 }
+
+#[test]
+fn v1_database_migrates_to_v2_keeping_rows() {
+    let (_d, path) = tmp();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let c = raw(&path);
+        c.execute_batch(SCHEMA_V1).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        c.execute(
+            "INSERT INTO torrents (id, name, save_path, desired_state, added_at)
+             VALUES (?1, 'old', 'C:/x', 'running', 1)",
+            [A],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO scans (torrent_id, file_path, verdict, findings, engines, scanned_at)
+             VALUES (?1, 'f', '{}', '[]', '{}', 0)",
+            [A],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.torrents().unwrap()[0].name, "old");
+    let rows = s.scans(&id(A)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].layers, "{}", "v1 rows get the column default");
+    let v: i64 = s
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+}
+
+#[test]
+fn scans_are_replaced_per_torrent() {
+    let (_d, path) = tmp();
+    let s = Store::open(&path).unwrap();
+    s.upsert_torrent(&torrent(A, 1)).unwrap();
+    s.upsert_torrent(&torrent(B, 2)).unwrap();
+    let row = |f: &str, at| ScanRow {
+        file_path: PathBuf::from(f),
+        sha256: None,
+        verdict: r#"{"kind":"noFindings"}"#.into(),
+        findings: "[]".into(),
+        engines: "{}".into(),
+        layers: "{}".into(),
+        scanned_at: at,
+    };
+    assert!(s.scans(&id(A)).unwrap().is_empty());
+    s.replace_scans(&id(A), &[row("a1", 1), row("a2", 1)])
+        .unwrap();
+    s.replace_scans(&id(B), &[row("b", 1)]).unwrap();
+    s.replace_scans(&id(A), &[row("a3", 2)]).unwrap();
+    assert_eq!(s.scans(&id(A)).unwrap(), vec![row("a3", 2)]);
+    assert_eq!(s.scans(&id(B)).unwrap(), vec![row("b", 1)]);
+    // Scan of an unknown torrent: FK error, nothing replaced.
+    assert!(
+        s.replace_scans(
+            &id("ffffffffffffffffffffffffffffffffffffffff"),
+            &[row("x", 3)]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn quarantine_records() {
+    let (_d, path) = tmp();
+    let s = Store::open(&path).unwrap();
+    s.upsert_torrent(&torrent(A, 1)).unwrap();
+    assert!(s.list_quarantine().unwrap().is_empty());
+    let q1 = s
+        .insert_quarantine(&id(A), Path::new(r"C:\d\bad.exe"), "aa", "yara.X", 5)
+        .unwrap();
+    let q2 = s
+        .insert_quarantine(&id(A), Path::new(r"C:\d\b2.exe"), "bb", "yara.Y", 6)
+        .unwrap();
+    assert_ne!(q1, q2);
+    s.set_quarantine_sha256(q2, "cc").unwrap();
+    // Entries outlive their torrent (no FK): the files are still in quarantine.
+    s.delete_torrent(&id(A)).unwrap();
+    let all = s.list_quarantine().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].original_path, PathBuf::from(r"C:\d\bad.exe"));
+    assert_eq!(all[0].torrent_id, Some(id(A)));
+    assert_eq!(all[1].sha256, "cc");
+    s.mark_restored(q1, 9).unwrap();
+    assert!(
+        s.quarantine_entry(q1).unwrap().is_none(),
+        "restored is gone"
+    );
+    assert_eq!(s.quarantine_entry(q2).unwrap().unwrap().reason, "yara.Y");
+    s.delete_quarantine(q2).unwrap();
+    assert!(s.list_quarantine().unwrap().is_empty());
+}

@@ -1,0 +1,1011 @@
+<!doctype html>
+<html lang="pl" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalTorrent v2</title>
+<!-- Static, self-contained mockup (no network). Spec: docs/design/ui-v2-spec.md. Data is fake. -->
+<style>
+/* ===== Tokens (ui-v2-spec.md §1) ===== */
+:root {
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, monospace;
+  --fs-cap: 11px; --fs-sm: 12px; --fs-body: 13px; --fs-h3: 15px; --fs-h2: 20px; --fs-hero: 28px;
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
+  --r-sm: 4px; --r-md: 6px; --r-lg: 10px;
+  --row-h: 44px; --rail-w: 208px; --drawer-w: 420px; --status-h: 28px;
+
+  --bg: #eceef1; --surface: #ffffff; --surface-2: #f6f7f8; --sunken: #e4e7eb;
+  --line: #dde0e5; --line-strong: #8a919c;
+  --fg: #15181d; --fg-2: #444b55; --fg-3: #5b636e;
+  --hover: #f1f3f5; --sel: #fdf0d5; --sel-line: #e09612;
+  --accent: #e8a21a; --accent-hover: #d6900c; --accent-ink: #1d1400; --accent-text: #8a5100;
+  --focus: #15181d; --focus-halo: #ffffff;
+  --track: #e3e6ea;
+  --c-down: #1a56b0; --c-seed: #146b42; --c-done: #444b55; --c-queue: #5b3fa6;
+  --c-check: #0b6574; --c-pause: #5b636e; --c-err: #b3261e; --c-warn: #8a5100; --c-meta: #1a56b0;
+  --overlay: rgb(20 22 26 / .45); --shadow: 0 12px 40px rgb(20 22 26 / .18), 0 2px 6px rgb(20 22 26 / .08);
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --bg: #111316; --surface: #1a1d21; --surface-2: #20242a; --sunken: #0d0f12;
+  --line: #2a2f36; --line-strong: #6e7782;
+  --fg: #e8eaed; --fg-2: #b8bfc8; --fg-3: #959ea9;
+  --hover: #22262c; --sel: #2d2816; --sel-line: #f2b23a;
+  --accent: #f2b23a; --accent-hover: #f6c25c; --accent-ink: #1d1400; --accent-text: #f2b23a;
+  --focus: #ffffff; --focus-halo: #111316;
+  --track: #2c3138;
+  --c-down: #78aeff; --c-seed: #5fd39a; --c-done: #b8bfc8; --c-queue: #bba6ff;
+  --c-check: #5fcfdd; --c-pause: #959ea9; --c-err: #ff8a80; --c-warn: #f3bb4f; --c-meta: #78aeff;
+  --overlay: rgb(0 0 0 / .6); --shadow: 0 12px 40px rgb(0 0 0 / .5), 0 2px 6px rgb(0 0 0 / .3);
+  color-scheme: dark;
+}
+
+/* ===== Base ===== */
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: var(--fs-body)/1.45 var(--font-ui); -webkit-font-smoothing: antialiased; overflow: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+h1, h2, h3, p { margin: 0; }
+.num { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); font-size: var(--fs-sm); }
+.muted { color: var(--fg-3); }
+.cap { font-size: var(--fs-cap); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--fg-3); }
+.ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+svg.i.sm { width: 12px; height: 12px; stroke-width: 2; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; box-shadow: 0 0 0 4px var(--focus-halo); }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* ===== Shell ===== */
+.app { display: grid; grid-template-columns: var(--rail-w) 1fr; grid-template-rows: 1fr var(--status-h); height: 100vh; min-width: 1024px; }
+
+/* Rail */
+.rail { grid-row: 1; background: var(--surface-2); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: var(--s3) var(--s2); gap: var(--s1); overflow: auto; }
+.brand { display: flex; align-items: center; gap: var(--s2); padding: var(--s1) var(--s2) var(--s3); font: 600 15px/1 var(--font-display); letter-spacing: .01em; }
+.brand svg { width: 22px; height: 22px; }
+.add-btn { margin: 0 var(--s1) var(--s3); justify-content: center; height: 34px; }
+.rail .cap { padding: var(--s3) var(--s2) var(--s1); }
+.nav { display: flex; align-items: center; gap: var(--s2); height: 30px; padding: 0 var(--s2); border: 0; border-radius: var(--r-md); background: none; color: var(--fg-2); cursor: pointer; text-align: left; width: 100%; position: relative; }
+.nav:hover { background: var(--hover); color: var(--fg); }
+.nav[aria-current="true"] { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 1px var(--line); }
+.nav[aria-current="true"]::before { content: ""; position: absolute; left: -8px; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: var(--sel-line); }
+.nav .lbl { flex: 1; }
+.nav .count { font-size: var(--fs-sm); color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.nav .count.alert { color: var(--surface); background: var(--c-err); border-radius: 9px; padding: 0 6px; font-weight: 600; }
+.nav .count.warn { color: var(--c-warn); font-weight: 600; }
+.rail-foot { margin-top: auto; padding: var(--s3) var(--s2) 0; border-top: 1px solid var(--line); display: grid; gap: var(--s1); font-size: var(--fs-sm); color: var(--fg-3); }
+
+/* Main column */
+.main { grid-row: 1; display: grid; grid-template-columns: 1fr auto; min-width: 0; min-height: 0; }
+.content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.toolbar { display: flex; align-items: center; gap: var(--s2); height: 52px; padding: 0 var(--s4); border-bottom: 1px solid var(--line); background: var(--surface); flex: none; }
+.toolbar h1 { font: 600 var(--fs-h2)/1 var(--font-display); margin-right: var(--s2); white-space: nowrap; }
+.toolbar .sep { width: 1px; height: 20px; background: var(--line); margin: 0 var(--s1); }
+.selinfo { font-size: var(--fs-sm); color: var(--fg-3); white-space: nowrap; }
+.spacer { flex: 1; }
+.search { display: flex; align-items: center; gap: var(--s2); height: 30px; width: 240px; padding: 0 var(--s2); border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--fg-3); }
+.search input { border: 0; background: none; outline: none; width: 100%; color: var(--fg); }
+.search:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+/* Buttons */
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 var(--s3); border-radius: var(--r-md); border: 1px solid var(--line-strong); background: var(--surface); cursor: pointer; white-space: nowrap; color: var(--fg); }
+.btn:hover:not(:disabled) { background: var(--hover); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
+.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.danger { background: var(--c-err); border-color: transparent; color: #fff; font-weight: 600; }
+:root[data-theme="dark"] .btn.danger { color: #1d0b09; }
+.btn.ghost { border-color: transparent; background: none; }
+.btn.ghost:hover:not(:disabled) { background: var(--hover); }
+.btn.icon { width: 30px; padding: 0; justify-content: center; }
+.btn.sm { height: 24px; padding: 0 var(--s2); font-size: var(--fs-sm); }
+.btn.icon.sm { width: 24px; padding: 0; }
+
+/* Banners (notices) */
+.banner { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) var(--s4); border-bottom: 1px solid var(--line); font-size: var(--fs-body); flex: none; }
+.banner .i { color: var(--c); }
+.banner b { font-weight: 600; }
+.banner.err { --c: var(--c-err); background: color-mix(in srgb, var(--c-err) 9%, var(--surface)); }
+.banner.warn { --c: var(--c-warn); background: color-mix(in srgb, var(--c-warn) 9%, var(--surface)); }
+.banner.info { --c: var(--c-down); background: color-mix(in srgb, var(--c-down) 8%, var(--surface)); }
+.banner p { flex: 1; }
+
+/* ===== Torrent table ===== */
+.table-wrap { flex: 1; overflow: auto; container-type: inline-size; container-name: list; background: var(--surface); }
+table.list { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+.list th { position: sticky; top: 0; z-index: 2; background: var(--surface-2); height: 32px; padding: 0 var(--s2); text-align: left; font-size: var(--fs-sm); font-weight: 600; color: var(--fg-2); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
+.list th button { all: unset; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; border-radius: var(--r-sm); padding: 2px 4px; margin: 0 -4px; }
+.list th button:focus-visible { outline: 2px solid var(--focus); }
+.list th[aria-sort] button { color: var(--fg); }
+.list th .arrow { font-size: 10px; color: var(--accent-text); }
+.list .r { text-align: right; }
+.list th.r button { flex-direction: row-reverse; }
+.list td { height: var(--row-h); padding: 0 var(--s2); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; vertical-align: middle; }
+.list tbody tr { cursor: default; }
+.list tbody tr:hover td { background: var(--hover); }
+.list tbody tr[aria-selected="true"] td { background: var(--sel); }
+.list tbody tr[aria-selected="true"] td:first-child { box-shadow: inset 3px 0 0 var(--sel-line); }
+.list tbody tr:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; box-shadow: none; }
+.c-q { width: 40px; } .c-name { width: auto; } .c-prog { width: 150px; } .c-state { width: 150px; }
+.c-down, .c-up { width: 84px; } .c-eta { width: 72px; } .c-ratio { width: 92px; } .c-peers { width: 56px; } .c-dg { width: 132px; }
+.qpos { font: 500 var(--fs-sm) var(--font-display); color: var(--fg-3); }
+.tname { font-weight: 600; }
+.tsub { font-size: var(--fs-sm); color: var(--fg-3); display: flex; gap: 6px; }
+.dim { color: var(--fg-3); }
+/* Responsive columns: hide low-priority columns when the drawer narrows the list */
+@container list (max-width: 900px) { .c-peers, .c-ratio, .c-q { display: none; } }
+@container list (max-width: 760px) { .c-eta, .c-up { display: none; } .c-dg { width: 48px; } .dg .lbl, .c-dg .lbl { display: none; } }
+
+/* Progress bar: the "10 pieces" bar is the signature element */
+.prog { display: grid; gap: 3px; }
+.prog .pct { font-size: var(--fs-sm); color: var(--fg-2); display: flex; justify-content: space-between; }
+.bar { --p: 0%; --c: var(--c-down); position: relative; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+.bar > i { display: block; height: 100%; width: var(--p); background: var(--c); }
+.bar::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 calc(10% - 1.5px), var(--bar-gap, var(--surface)) calc(10% - 1.5px) 10%); }
+tr[aria-selected="true"] .bar { --bar-gap: var(--sel); }
+tr:hover .bar { --bar-gap: var(--hover); }
+.bar.hatch > i { background: repeating-linear-gradient(-45deg, var(--c) 0 4px, color-mix(in srgb, var(--c) 45%, transparent) 4px 8px); background-size: 11.3px 11.3px; animation: hatch 1s linear infinite; }
+@keyframes hatch { to { background-position: 11.3px 0; } }
+.bar.lg { height: 10px; border-radius: 5px; }
+
+/* State chip: color + glyph + text (never color alone) */
+.chip { --c: var(--fg-2); display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px 0 6px; border-radius: var(--r-sm); font-size: var(--fs-sm); font-weight: 600; color: var(--c); background: color-mix(in srgb, var(--c) 11%, transparent); max-width: 100%; }
+.chip.outline { background: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 55%, transparent); }
+.chip span { overflow: hidden; text-overflow: ellipsis; }
+.st-downloading { --c: var(--c-down); } .st-seeding { --c: var(--c-seed); } .st-completed { --c: var(--c-done); }
+.st-queued { --c: var(--c-queue); } .st-checking { --c: var(--c-check); } .st-paused { --c: var(--c-pause); }
+.st-error { --c: var(--c-err); } .st-meta { --c: var(--c-meta); }
+
+/* DeepGuard badge: shield shape varies per verdict */
+.dg { --c: var(--fg-3); display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-sm); color: var(--c); font-weight: 600; }
+.dg svg { width: 16px; height: 16px; }
+.dg-none { --c: var(--c-seed); } .dg-sus { --c: var(--c-warn); } .dg-mal { --c: var(--c-err); } .dg-ns { --c: var(--fg-3); } .dg-pend { --c: var(--fg-3); font-weight: 400; } .dg-scan { --c: var(--c-check); }
+
+/* Empty state */
+.empty { display: grid; place-items: center; text-align: center; padding: 72px var(--s4); gap: var(--s2); color: var(--fg-2); }
+.empty h2 { font: 600 var(--fs-h2) var(--font-display); color: var(--fg); }
+
+/* ===== Drawer ===== */
+.drawer { width: var(--drawer-w); border-left: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; }
+.drawer[hidden] { display: none; }
+.dhead { padding: var(--s3) var(--s4) 0; display: grid; gap: var(--s2); }
+.dhead .row1 { display: flex; align-items: flex-start; gap: var(--s2); }
+.dhead h2 { font: 600 var(--fs-h3)/1.3 var(--font-display); flex: 1; overflow-wrap: anywhere; }
+.dhead .row2 { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.tabs { display: flex; gap: 2px; padding: 0 var(--s3); border-bottom: 1px solid var(--line); margin-top: var(--s2); }
+.tab { border: 0; background: none; height: 36px; padding: 0 var(--s2); cursor: pointer; color: var(--fg-2); border-bottom: 2px solid transparent; display: inline-flex; align-items: center; gap: 5px; }
+.tab:hover { color: var(--fg); }
+.tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--sel-line); font-weight: 600; }
+.tab .dot { width: 7px; height: 7px; border-radius: 2px; background: var(--c); }
+.pane { flex: 1; overflow: auto; padding: var(--s4); display: grid; gap: var(--s4); align-content: start; }
+.hero { display: grid; gap: var(--s2); }
+.hero .big { font: 500 var(--fs-hero)/1 var(--font-display); font-variant-numeric: tabular-nums; }
+.hero .big small { font-size: var(--fs-h3); color: var(--fg-3); }
+.stats { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; }
+.stat { background: var(--surface); padding: var(--s2) var(--s3); display: grid; gap: 2px; }
+.stat .k { font-size: var(--fs-sm); color: var(--fg-3); }
+.stat .v { font: 500 var(--fs-h3) var(--font-display); font-variant-numeric: tabular-nums; }
+.stat .v small { font: 400 var(--fs-sm) var(--font-ui); color: var(--fg-3); }
+.goal { height: 4px; border-radius: 2px; background: var(--track); margin-top: 4px; overflow: hidden; }
+.goal i { display: block; height: 100%; background: var(--c-seed); }
+dl.kv { display: grid; grid-template-columns: 112px 1fr; gap: 6px var(--s3); margin: 0; font-size: var(--fs-body); }
+dl.kv dt { color: var(--fg-3); } dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.card { border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--s3); display: grid; gap: var(--s2); }
+.card.err { --c: var(--c-err); border-color: color-mix(in srgb, var(--c) 45%, transparent); background: color-mix(in srgb, var(--c) 6%, var(--surface)); }
+.card.warn { --c: var(--c-warn); border-color: color-mix(in srgb, var(--c) 45%, transparent); background: color-mix(in srgb, var(--c) 6%, var(--surface)); }
+.card .t { display: flex; align-items: center; gap: var(--s2); font-weight: 600; color: var(--c, var(--fg)); }
+.card .acts { display: flex; gap: var(--s2); flex-wrap: wrap; }
+details.tech summary { cursor: pointer; font-size: var(--fs-sm); color: var(--fg-3); }
+details.tech code { display: block; margin-top: 4px; font-family: var(--font-mono); font-size: var(--fs-sm); white-space: pre-wrap; color: var(--fg-2); }
+.multi { display: grid; gap: var(--s3); }
+
+/* Files */
+.filesum { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--fg-2); }
+.files { border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; }
+.frow { display: grid; grid-template-columns: 24px 1fr 72px 56px; align-items: center; gap: var(--s2); padding: 6px var(--s2); border-bottom: 1px solid var(--line); font-size: var(--fs-body); }
+.frow:last-child { border-bottom: 0; }
+.frow.head { background: var(--surface-2); font-size: var(--fs-sm); color: var(--fg-2); font-weight: 600; }
+.frow .path { min-width: 0; }
+.frow .path .dir { color: var(--fg-3); }
+.frow .tag { display: inline-flex; align-items: center; gap: 3px; font-size: var(--fs-cap); font-weight: 600; color: var(--c-err); }
+.frow.off .path { color: var(--fg-3); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+.applybar { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); border-radius: var(--r-md); background: var(--sel); border: 1px solid color-mix(in srgb, var(--sel-line) 50%, transparent); }
+.applybar p { flex: 1; font-size: var(--fs-sm); }
+.hint { font-size: var(--fs-sm); color: var(--fg-3); }
+.hint.bad { color: var(--c-err); }
+
+/* Simple tables (peers, quarantine, queue) */
+table.simple { width: 100%; border-collapse: collapse; font-size: var(--fs-body); }
+.simple th { text-align: left; font-size: var(--fs-sm); color: var(--fg-2); font-weight: 600; padding: 6px var(--s2); border-bottom: 1px solid var(--line); background: var(--surface-2); white-space: nowrap; }
+.simple td { padding: 7px var(--s2); border-bottom: 1px solid var(--line); vertical-align: middle; }
+.simple .r { text-align: right; }
+
+/* Security */
+.verdict { --c: var(--fg-3); display: grid; grid-template-columns: 40px 1fr; gap: var(--s3); padding: var(--s3); border-radius: var(--r-md); border: 1px solid color-mix(in srgb, var(--c) 40%, var(--line)); background: color-mix(in srgb, var(--c) 7%, var(--surface)); }
+.verdict svg { width: 40px; height: 40px; color: var(--c); }
+.verdict h3 { font: 600 var(--fs-h3) var(--font-display); color: var(--c); }
+.verdict p { font-size: var(--fs-sm); color: var(--fg-2); margin-top: 2px; }
+.engines { font-size: var(--fs-sm); color: var(--fg-3); display: grid; gap: 2px; }
+.engines b { color: var(--fg-2); font-weight: 600; }
+.fscan { border: 1px solid var(--line); border-radius: var(--r-md); }
+.fscan + .fscan { margin-top: var(--s2); }
+.fscan summary { list-style: none; display: grid; grid-template-columns: 16px 1fr auto; gap: var(--s2); align-items: center; padding: var(--s2) var(--s3); cursor: pointer; }
+.fscan summary::-webkit-details-marker { display: none; }
+.fscan summary .chev { transition: transform .15s; color: var(--fg-3); }
+.fscan[open] summary .chev { transform: rotate(90deg); }
+.layers { display: grid; padding: 0 var(--s3) var(--s3); gap: 0; }
+.layer { display: grid; grid-template-columns: 96px 18px 1fr; gap: var(--s2); align-items: start; padding: 6px 0; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
+.layer .ln { color: var(--fg-3); }
+.layer .ok { color: var(--c-seed); } .layer .part { color: var(--c-warn); } .layer .no { color: var(--fg-3); } .layer .hit { color: var(--c-err); }
+.finding { margin-top: 2px; padding: 6px var(--s2); border-left: 3px solid var(--c); background: color-mix(in srgb, var(--c) 8%, transparent); border-radius: 0 var(--r-sm) var(--r-sm) 0; }
+.finding .id { font-family: var(--font-mono); font-size: var(--fs-cap); color: var(--fg-3); }
+
+/* Forms */
+.field { display: grid; gap: 4px; }
+.field > .lab { font-size: var(--fs-sm); font-weight: 600; color: var(--fg-2); }
+.input, select.input, textarea.input { height: 30px; padding: 0 var(--s2); border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--fg); }
+textarea.input { height: auto; padding: 6px var(--s2); font-family: var(--font-mono); font-size: var(--fs-sm); resize: vertical; }
+.input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; box-shadow: none; }
+.input[aria-invalid="true"] { border-color: var(--c-err); }
+.input.w-num { width: 96px; text-align: right; }
+.inline { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
+.check { display: flex; align-items: flex-start; gap: var(--s2); cursor: pointer; }
+.check input { margin-top: 2px; }
+.check small { display: block; color: var(--fg-3); font-size: var(--fs-sm); }
+.seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: var(--r-md); overflow: hidden; }
+.seg button { border: 0; background: var(--surface); padding: 0 var(--s3); height: 28px; cursor: pointer; color: var(--fg-2); border-right: 1px solid var(--line); }
+.seg button:last-child { border-right: 0; }
+.seg button[aria-checked="true"] { background: var(--sel); color: var(--fg); font-weight: 600; box-shadow: inset 0 -2px 0 var(--sel-line); }
+.seg button:focus-visible { outline-offset: -2px; }
+.toggle { display: flex; align-items: flex-start; gap: var(--s3); cursor: pointer; }
+.toggle .sw { flex: none; width: 36px; height: 20px; border-radius: 10px; border: 1px solid var(--line-strong); background: var(--sunken); position: relative; margin-top: 1px; }
+.toggle .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--fg-3); transition: left .12s; }
+.toggle input { position: absolute; opacity: 0; }
+.toggle input:checked + .sw { background: var(--accent); border-color: var(--accent); }
+.toggle input:checked + .sw::after { left: 19px; background: var(--accent-ink); }
+.toggle input:focus-visible + .sw { outline: 2px solid var(--focus); outline-offset: 2px; }
+.toggle small { display: block; color: var(--fg-3); font-size: var(--fs-sm); }
+
+/* ===== Pages (queue, quarantine, settings) ===== */
+.page { flex: 1; overflow: auto; padding: var(--s5) var(--s5) var(--s6); display: grid; gap: var(--s5); align-content: start; }
+.page > section { max-width: 980px; display: grid; gap: var(--s3); }
+.page h2 { font: 600 var(--fs-h3) var(--font-display); }
+.lead { color: var(--fg-2); max-width: 70ch; }
+.slots { display: flex; gap: var(--s3); flex-wrap: wrap; }
+.slot { border: 1px solid var(--line); background: var(--surface); border-radius: var(--r-md); padding: var(--s3) var(--s4); min-width: 260px; display: grid; gap: var(--s2); }
+.slot .v { font: 500 var(--fs-hero)/1 var(--font-display); }
+.slot .v small { font-size: var(--fs-h3); color: var(--fg-3); }
+.pips { display: flex; gap: 4px; } .pips i { width: 22px; height: 6px; border-radius: 2px; background: var(--track); } .pips i.on { background: var(--c); }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; }
+.qrow-wait td:nth-child(2) { color: var(--fg-2); }
+.settings { flex: 1; display: grid; grid-template-columns: 200px 1fr; min-height: 0; }
+.snav { border-right: 1px solid var(--line); padding: var(--s4) var(--s2); display: grid; gap: 2px; align-content: start; background: var(--surface); }
+.sbody { overflow: auto; padding: var(--s5); display: grid; gap: var(--s5); align-content: start; }
+.sgroup { max-width: 680px; display: grid; gap: var(--s4); padding-bottom: var(--s5); border-bottom: 1px solid var(--line); }
+.sgroup:last-child { border-bottom: 0; }
+.sgroup h2 { font: 600 var(--fs-h3) var(--font-display); }
+.netstat { --c: var(--c-seed); display: flex; align-items: center; gap: var(--s3); padding: var(--s3); border-radius: var(--r-md); border: 1px solid color-mix(in srgb, var(--c) 40%, var(--line)); background: color-mix(in srgb, var(--c) 7%, var(--surface)); }
+.netstat .i { color: var(--c); width: 24px; height: 24px; }
+.netstat.down { --c: var(--c-err); }
+.netstat.off { --c: var(--fg-3); }
+
+/* ===== Status bar ===== */
+.status { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--s4); padding: 0 var(--s3); background: var(--surface-2); border-top: 1px solid var(--line); font-size: var(--fs-sm); color: var(--fg-2); white-space: nowrap; }
+.status .it { display: inline-flex; align-items: center; gap: 5px; }
+.status .it b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.status .sep { width: 1px; height: 14px; background: var(--line-strong); }
+.status button.it { border: 0; background: none; cursor: pointer; padding: 2px 4px; border-radius: var(--r-sm); color: inherit; }
+.status button.it:hover { background: var(--hover); }
+.status .it b.bad { color: var(--c-err); }
+.status .ok { color: var(--c-seed); } .status .bad { color: var(--c-err); } .status .warn { color: var(--c-warn); }
+
+/* ===== Overlays ===== */
+dialog { border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface); color: var(--fg); padding: 0; box-shadow: var(--shadow); width: min(560px, calc(100vw - 32px)); }
+dialog::backdrop { background: var(--overlay); }
+.dlg-h { display: flex; align-items: center; gap: var(--s2); padding: var(--s4) var(--s5) 0; }
+.dlg-h h2 { font: 600 17px var(--font-display); flex: 1; }
+.dlg-b { padding: var(--s4) var(--s5); display: grid; gap: var(--s4); max-height: 70vh; overflow: auto; }
+.dlg-f { display: flex; justify-content: flex-end; gap: var(--s2); padding: var(--s3) var(--s5) var(--s4); border-top: 1px solid var(--line); background: var(--surface-2); border-radius: 0 0 var(--r-lg) var(--r-lg); }
+.dlg-f .left { margin-right: auto; }
+.drop { border: 1.5px dashed var(--line-strong); border-radius: var(--r-md); padding: var(--s3); display: flex; align-items: center; gap: var(--s3); background: var(--surface-2); }
+.drop .i { width: 24px; height: 24px; color: var(--fg-3); }
+.preview { border: 1px solid var(--line); border-radius: var(--r-md); }
+.preview .ph { display: flex; justify-content: space-between; padding: var(--s2) var(--s3); background: var(--surface-2); border-bottom: 1px solid var(--line); font-size: var(--fs-sm); }
+.menu { position: fixed; z-index: 50; min-width: 240px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-md); box-shadow: var(--shadow); padding: 4px; }
+.menu button { display: flex; align-items: center; gap: var(--s2); width: 100%; height: 30px; padding: 0 var(--s2); border: 0; background: none; border-radius: var(--r-sm); cursor: pointer; text-align: left; color: var(--fg); }
+.menu button:hover, .menu button:focus-visible { background: var(--hover); outline: none; box-shadow: none; }
+.menu button.danger { color: var(--c-err); }
+.menu button:disabled { opacity: .45; cursor: default; background: none; }
+.menu button .kb { margin-left: auto; font-size: var(--fs-cap); color: var(--fg-3); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.toast { position: fixed; right: 16px; bottom: 40px; z-index: 60; background: var(--fg); color: var(--surface); padding: var(--s2) var(--s3); border-radius: var(--r-md); box-shadow: var(--shadow); font-size: var(--fs-sm); }
+
+/* Mockup-only control panel (not part of the app) */
+.demo { position: fixed; left: 12px; bottom: 40px; z-index: 40; background: var(--fg); color: var(--surface); border-radius: var(--r-md); padding: var(--s2); display: grid; gap: 4px; font-size: var(--fs-cap); box-shadow: var(--shadow); opacity: .92; }
+.demo b { letter-spacing: .06em; text-transform: uppercase; }
+.demo button { font-size: var(--fs-cap); border: 1px solid color-mix(in srgb, var(--surface) 40%, transparent); background: none; color: inherit; border-radius: var(--r-sm); padding: 3px 6px; cursor: pointer; text-align: left; }
+.demo button:focus-visible { outline-color: var(--surface); }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="M8 2.5v10M3.5 8 8 12.5 12.5 8"/></symbol>
+  <symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13.5v-10M3.5 8 8 3.5 12.5 8"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="m3 8.5 3.2 3L13 4.5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9"/></symbol>
+  <symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3.2v9.6L12.5 8z"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 16 16"><path d="M13 7.5A5 5 0 0 0 4 4.8M3 8.5a5 5 0 0 0 9 2.7"/><path d="M4 2v3h3M12 14v-3H9"/></symbol>
+  <symbol id="i-dots" viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.6"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2 14.5 13.5h-13z"/><path d="M8 6.5v3M8 11.6h.01"/></symbol>
+  <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/></symbol>
+  <symbol id="i-list" viewBox="0 0 16 16"><path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01"/></symbol>
+  <symbol id="i-stack" viewBox="0 0 16 16"><path d="M2.5 5h11M2.5 8h11M2.5 11h7"/><path d="m12 10 1.5 1.5L12 13"/></symbol>
+  <symbol id="i-box" viewBox="0 0 16 16"><path d="M2.5 5 8 2.5 13.5 5v6L8 13.5 2.5 11z"/><path d="M2.5 5 8 7.5 13.5 5M8 7.5v6"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></symbol>
+  <symbol id="i-chevup" viewBox="0 0 16 16"><path d="M3.5 10 8 5.5l4.5 4.5"/></symbol>
+  <symbol id="i-chevdown" viewBox="0 0 16 16"><path d="M3.5 6 8 10.5 12.5 6"/></symbol>
+  <symbol id="i-top" viewBox="0 0 16 16"><path d="M3.5 3h9M4 10 8 6l4 4"/></symbol>
+  <symbol id="i-bottom" viewBox="0 0 16 16"><path d="M3.5 13h9M4 6l4 4 4-4"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 4.5h4l1.3 1.5H14v6.5H2z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 16 16"><path d="M4 2h5l3 3v9H4z"/><path d="M9 2v3h3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 16 16"><path d="M6.5 9.5 9.5 6.5M7 4.5l1-1a2.8 2.8 0 0 1 4 4l-1 1M9 11.5l-1 1a2.8 2.8 0 0 1-4-4l1-1"/></symbol>
+  <symbol id="i-net" viewBox="0 0 16 16"><path d="M8 13.5V9M4.5 13.5h7M5 9h6V3H5z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></symbol>
+  <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.5V11M8 5h.01"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 3.5v-1h-8v8h1"/></symbol>
+  <!-- DeepGuard shields -->
+  <symbol id="sh-none" viewBox="0 0 16 16"><path d="M8 1.8 13.2 3.6v4.1c0 3.1-2.2 5.4-5.2 6.5-3-1.1-5.2-3.4-5.2-6.5V3.6z"/><path d="m5.6 8 1.7 1.7 3.2-3.4"/></symbol>
+  <symbol id="sh-sus" viewBox="0 0 16 16"><path d="M8 1.8 13.2 3.6v4.1c0 3.1-2.2 5.4-5.2 6.5-3-1.1-5.2-3.4-5.2-6.5V3.6z"/><path d="M8 5v3.4M8 10.6h.01" stroke-width="2"/></symbol>
+  <symbol id="sh-mal" viewBox="0 0 16 16"><path d="M8 1.8 13.2 3.6v4.1c0 3.1-2.2 5.4-5.2 6.5-3-1.1-5.2-3.4-5.2-6.5V3.6z" fill="currentColor"/><path d="m6 6 4 4M10 6l-4 4" stroke="var(--surface)" stroke-width="1.8"/></symbol>
+  <symbol id="sh-ns" viewBox="0 0 16 16"><path d="M8 1.8 13.2 3.6v4.1c0 3.1-2.2 5.4-5.2 6.5-3-1.1-5.2-3.4-5.2-6.5V3.6z" stroke-dasharray="2 1.6"/><path d="M5.5 8h5"/></symbol>
+  <symbol id="sh-pend" viewBox="0 0 16 16"><path d="M8 1.8 13.2 3.6v4.1c0 3.1-2.2 5.4-5.2 6.5-3-1.1-5.2-3.4-5.2-6.5V3.6z" stroke-dasharray="2 1.6"/><path d="M8 5.5v2.7l1.6 1"/></symbol>
+  <symbol id="sh-scan" viewBox="0 0 16 16"><path d="M8 1.8 13.2 3.6v4.1c0 3.1-2.2 5.4-5.2 6.5-3-1.1-5.2-3.4-5.2-6.5V3.6z"/><path d="M5 7.5h6M5 9.5h6" /></symbol>
+</svg>
+
+<div class="app" id="app">
+  <nav class="rail" id="rail" aria-label="Nawigacja"></nav>
+  <div class="main" id="main"></div>
+  <footer class="status" id="status" aria-label="Pasek stanu"></footer>
+</div>
+
+<div class="demo" id="demo" aria-label="Sterowanie makietą">
+  <b>Makieta</b>
+  <button data-demo="theme">Motyw: jasny / ciemny</button>
+  <button data-demo="iface">Interfejs VPN: wyłącz / włącz</button>
+  <button data-demo="empty">Pusta lista: tak / nie</button>
+  <button data-demo="hide">Ukryj ten panel</button>
+</div>
+
+<dialog id="dlg"></dialog>
+<div id="menu" class="menu" role="menu" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script>
+"use strict";
+// Explicit lookups: window.status is a legacy string property, so id-globals are unreliable.
+const rail = document.getElementById("rail"), main = document.getElementById("main"), statusBar = document.getElementById("status");
+// ---------- Fake data (legal content; ids made up) ----------
+const KB = 1024, MB = KB * 1024, GB = MB * 1024;
+const DL = "C:\\Users\\Jan\\Downloads\\LocalTorrent";
+const AV = "Norton Security (AMSI)";
+const ENG = { av: AV, yara: "yara-x 1.9.0", rules: "LocalTorrent rules 2026.11.2" };
+
+const T = [
+  { id: "3b245504cf5f11bbdbe1201cea6a6bf45aee1bc0", name: "ubuntu-26.04-desktop-amd64.iso", size: 6.1 * GB, p: .62, st: "downloading", down: 11.8 * MB, up: 420 * KB, eta: 212, ratio: .08, peers: 48, q: 1, dg: "pend", path: DL, upT: 0.31 * GB, dlT: 3.78 * GB, seed: 0,
+    files: [["ubuntu-26.04-desktop-amd64.iso", 6.1 * GB, .62, true]] },
+  { id: "9c41e0d7a2b84f61c3e5a90d1f7b2c4e8a6d0f13", name: null, size: 0, p: 0, st: "meta", down: 0, up: 0, eta: null, ratio: 0, peers: 3, q: 2, dg: "pend", path: DL, upT: 0, dlT: 0, seed: 0, files: null },
+  { id: "c7a1e5f2d9b04a1e8f6c3d2b7a9e0f1c4d5b6a7e", name: "fedora-workstation-44-x86_64.iso", size: 2.6 * GB, p: 0, st: "queued", down: 0, up: 0, eta: null, ratio: 0, peers: 0, q: 3, dg: "pend", path: DL, upT: 0, dlT: 0, seed: 0,
+    files: [["Fedora-Workstation-Live-x86_64-44.iso", 2.6 * GB, 0, true], ["Fedora-Workstation-44-x86_64-CHECKSUM", 1.1 * KB, 0, true]] },
+  { id: "a88fda5954e89178c372716a6a78b8180ed4dad3", name: "Sintel (2010) 4K — Blender Open Movie", size: 5.2 * GB, p: .33, st: "paused", down: 0, up: 0, eta: null, ratio: .02, peers: 0, q: 4, dg: "pend", path: "D:\\Filmy", upT: 0.03 * GB, dlT: 1.72 * GB, seed: 0,
+    files: [["Sintel.2010.4K.mkv", 4.9 * GB, .32, true], ["Sintel.2010.1080p.mkv", 0.29 * GB, .5, false], ["subtitles/sintel_pl.srt", 18 * KB, 1, true], ["subtitles/sintel_en.srt", 17 * KB, 1, true], ["poster.jpg", 2.1 * MB, 1, true]] },
+  { id: "5e3f9b0c1d2a4e6f8a7b9c0d1e2f3a4b5c6d7e8f", name: "archlinux-2026.11.01-x86_64.iso", size: 1.2 * GB, p: .48, st: "checking", down: 0, up: 0, eta: null, ratio: 0, peers: 0, q: 5, dg: "pend", path: DL, upT: 0, dlT: 0.58 * GB, seed: 0,
+    files: [["archlinux-2026.11.01-x86_64.iso", 1.2 * GB, .48, true]] },
+  { id: "e1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0", name: "Night of the Living Dead (1968) [domena publiczna]", size: 1.4 * GB, p: .71, st: "error", err: "storage.path_missing", down: 0, up: 0, eta: null, ratio: .11, peers: 0, q: 6, dg: "pend", path: "E:\\Filmy", upT: 0.11 * GB, dlT: 0.99 * GB, seed: 0,
+    files: [["Night.of.the.Living.Dead.1968.mp4", 1.4 * GB, .71, true]] },
+  { id: "d016d558f3b9944505ae2a2ea87ec12749f3add9", name: "debian-13.2.0-amd64-netinst.iso", size: 754 * MB, p: 1, st: "seeding", down: 0, up: 1.1 * MB, eta: null, ratio: 1.42, goal: 2, peers: 9, q: 7, dg: "none", path: DL, upT: 1.05 * GB, dlT: 754 * MB, seed: 5 * 3600 + 40 * 60,
+    files: [["debian-13.2.0-amd64-netinst.iso", 754 * MB, 1, true]] },
+  { id: "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c", name: "Big Buck Bunny (2008) 1080p", size: 2.3 * GB, p: 1, st: "completed", down: 0, up: 0, eta: null, ratio: 2.0, goal: 2, peers: 0, q: 8, dg: "none", path: "D:\\Filmy", upT: 4.6 * GB, dlT: 2.3 * GB, seed: 19 * 3600,
+    files: [["Big.Buck.Bunny.2008.1080p.mp4", 2.27 * GB, 1, true], ["Big.Buck.Bunny.poster.png", 1.4 * MB, 1, true], ["LICENSE.txt", 2 * KB, 1, true]] },
+  { id: "0f9e8d7c6b5a49382716f5e4d3c2b1a0f9e8d7c6", name: "LibreOffice_26.2.1_Win_x86-64", size: 362 * MB, p: 1, st: "seeding", down: 0, up: 640 * KB, eta: null, ratio: .64, peers: 6, q: 9, dg: "ns", path: DL, upT: 232 * MB, dlT: 362 * MB, seed: 2 * 3600 + 5 * 60,
+    files: [["LibreOffice_26.2.1_Win_x86-64.msi", 361 * MB, 1, true], ["LibreOffice_26.2.1_Win_x86-64.msi.sha256", 0.1 * KB, 1, true]] },
+  { id: "4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b", name: "The General (1926) 720p", size: 1.1 * GB, p: 1, st: "completed", down: 0, up: 0, eta: null, ratio: .37, peers: 0, q: 10, dg: "sus", path: "D:\\Filmy", upT: 0.41 * GB, dlT: 1.1 * GB, seed: 40 * 60,
+    files: [["The.General.1926.720p.mp4", 1.08 * GB, 1, true], ["The.General.1926.720p.mp4.exe", 1.9 * MB, 1, true], ["readme.txt", 1 * KB, 1, true]] },
+  { id: "7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c", name: "OpenDocument-Templates-Pack-2026", size: 84 * MB, p: 1, st: "seeding", down: 0, up: 96 * KB, eta: null, ratio: .21, peers: 2, q: 11, dg: "mal", path: DL, upT: 17 * MB, dlT: 84 * MB, seed: 25 * 60,
+    files: [["templates/letters.zip", 31 * MB, 1, true], ["templates/invoices.zip", 52 * MB, 1, true], ["Templates-Installer.exe", 0.7 * MB, 1, false, "q"]] },
+];
+
+const QUAR = [
+  { id: 14, file: "Templates-Installer.exe", orig: DL + "\\OpenDocument-Templates-Pack-2026\\Templates-Installer.exe", tor: "OpenDocument-Templates-Pack-2026", torId: T[10].id, reason: "Norton Security (AMSI): EICAR-Test-File; YARA: EICAR_Test_File", at: "26.11.2026, 14:32", sha: "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f", size: 0.7 * MB, restored: null },
+  { id: 9, file: "invoice_viewer.scr", orig: DL + "\\Office-Forms-Bundle\\invoice_viewer.scr", tor: "Office-Forms-Bundle (usunięty)", torId: null, reason: "Norton Security (AMSI): Trojan.Gen.2", at: "21.11.2026, 09:05", sha: "9f2d4e1a7b3c5d6e8f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e", size: 1.3 * MB, restored: null },
+  { id: 3, file: "codecs-setup.exe", orig: "D:\\Filmy\\Old-Codecs\\codecs-setup.exe", tor: "Old-Codecs", torId: null, reason: "YARA: Suspicious_Packer_UPX_Dropper (wysoka ważność)", at: "12.11.2026, 18:47", sha: "c0ffee00aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff", size: 4.4 * MB, restored: "13.11.2026, 10:02" },
+];
+
+const IFACES = [
+  { id: "{6F1A…}NordLynx", name: "NordLynx", addr: "10.5.0.2", up: true, vpn: true },
+  { id: "{2B7C…}Ethernet", name: "Ethernet", addr: "192.168.1.20", up: true },
+  { id: "{9D3E…}Wi-Fi", name: "Wi-Fi", addr: "—", up: false },
+];
+
+const S = {
+  view: "torrents", filter: "all", query: "", sel: new Set(), focus: null, anchor: null,
+  sort: { key: "q", dir: 1 }, tab: "overview", ifaceDown: false, empty: false, sec: "general",
+  settings: { lang: "pl", theme: "light", dir: DL, down: null, up: 5120, ratio: 2, minutes: 1440, ratioOn: true, minOn: true, maxDl: 2, maxSeed: 5, iface: IFACES[0].id, autoResume: true, port: 50413, dht: true, upnp: false, dg: true, av: true },
+  restart: false, fileDraft: null, optDraft: {},
+};
+
+// ---------- Formatting (pl-PL) ----------
+const nf1 = new Intl.NumberFormat("pl-PL", { maximumFractionDigits: 1, minimumFractionDigits: 1 });
+const nf2 = new Intl.NumberFormat("pl-PL", { maximumFractionDigits: 2, minimumFractionDigits: 2 });
+const nf0 = new Intl.NumberFormat("pl-PL");
+const bytes = (b) => b >= GB ? nf1.format(b / GB) + " GB" : b >= MB ? nf1.format(b / MB) + " MB" : b >= KB ? nf0.format(Math.round(b / KB)) + " KB" : nf0.format(b) + " B";
+const speed = (b) => b ? bytes(b) + "/s" : "—";
+const pct = (p) => nf0.format(Math.floor(p * 100)) + "%";
+const dur = (s) => s == null ? "—" : s < 60 ? s + " s" : s < 3600 ? Math.round(s / 60) + " min" : Math.floor(s / 3600) + " h " + (Math.round(s % 3600 / 60) ? Math.round(s % 3600 / 60) + " min" : "");
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const ic = (id, cls = "") => `<svg class="i ${cls}" aria-hidden="true"><use href="#${id}"/></svg>`;
+const short = (h) => h.slice(0, 8) + "…" + h.slice(-4);
+
+// ---------- State and badge vocab ----------
+const STATE = {
+  meta: ["Metadane…", "i-dots", "st-meta"], downloading: ["Pobieranie", "i-down", "st-downloading"], seeding: ["Seedowanie", "i-up", "st-seeding"],
+  completed: ["Ukończony", "i-check", "st-completed outline"], queued: ["W kolejce", "i-clock", "st-queued outline"], checking: ["Sprawdzanie", "i-sync", "st-checking"],
+  paused: ["Wstrzymany", "i-pause", "st-paused outline"], error: ["Błąd", "i-alert", "st-error"],
+};
+const ERR = { "storage.path_missing": ["Brak folderu", "Brak folderu pobierania E:\\Filmy. Podłącz dysk ponownie, a potem wznów torrent.", "The system cannot find the path specified. (os error 3)"] };
+const DG = {
+  none: ["sh-none", "dg-none", "Brak zagrożeń", "Nie znaleziono znanych zagrożeń"], sus: ["sh-sus", "dg-sus", "Podejrzany", "Podejrzane pliki: decyzja należy do Ciebie"],
+  mal: ["sh-mal", "dg-mal", "Kwarantanna", "Wykryto złośliwy plik: przeniesiono do kwarantanny"], ns: ["sh-ns", "dg-ns", "Nie skanowano", "Nie wszystkie warstwy zostały sprawdzone"],
+  pend: ["sh-pend", "dg-pend", "Po ukończeniu", "Skan nastąpi po ukończeniu pobierania"], scan: ["sh-scan", "dg-scan", "Skanowanie…", "Trwa skanowanie"],
+};
+const chip = (t) => { const [l, g, c] = STATE[t.st]; const lbl = t.st === "error" ? ERR[t.err][0] : t.st === "queued" ? `W kolejce · #${t.q}` : l; return `<span class="chip ${c}" title="${esc(t.st === "error" ? ERR[t.err][1] : l)}">${ic(g, "sm")}<span>${lbl}</span></span>`; };
+const badge = (t) => { const [s, c, l, long] = DG[t.dg]; return `<span class="dg ${c}" title="DeepGuard: ${long}"><svg class="i" aria-hidden="true"><use href="#${s}"/></svg><span class="lbl">${l}</span><span class="sr">DeepGuard: ${long}</span></span>`; };
+const barColor = { downloading: "var(--c-down)", seeding: "var(--c-seed)", completed: "var(--c-seed)", queued: "var(--c-queue)", checking: "var(--c-check)", paused: "var(--c-pause)", error: "var(--c-err)", meta: "var(--c-meta)" };
+const bar = (t, lg) => `<div class="bar ${lg ? "lg" : ""} ${t.st === "checking" || t.st === "meta" ? "hatch" : ""}" style="--p:${t.st === "meta" ? 100 : t.p * 100}%;--c:${barColor[t.st]}" role="progressbar" aria-label="Postęp" aria-valuenow="${Math.round(t.p * 100)}" aria-valuemin="0" aria-valuemax="100"><i></i></div>`;
+const tname = (t) => t.name ?? "Pobieranie metadanych…";
+const goalOf = (t) => t.goal ?? (S.settings.ratioOn ? S.settings.ratio : null);
+
+// ---------- Filters ----------
+const FILTERS = [
+  ["all", "Wszystkie", "i-list", () => true],
+  ["downloading", "Pobierane", "i-down", (t) => ["downloading", "meta", "checking"].includes(t.st)],
+  ["seeding", "Seedowane", "i-up", (t) => t.st === "seeding"],
+  ["queued", "W kolejce", "i-clock", (t) => t.st === "queued"],
+  ["completed", "Ukończone", "i-check", (t) => t.st === "completed" || (t.p === 1 && t.st === "seeding")],
+  ["paused", "Wstrzymane", "i-pause", (t) => t.st === "paused"],
+  ["error", "Błędy", "i-alert", (t) => t.st === "error"],
+  ["security", "Bezpieczeństwo", "sh-sus", (t) => ["sus", "mal", "ns"].includes(t.dg)],
+];
+const list = () => S.empty ? [] : T;
+const visible = () => {
+  const f = FILTERS.find((x) => x[0] === S.filter)[3], q = S.query.trim().toLowerCase();
+  const k = S.sort.key, d = S.sort.dir;
+  const val = (t) => k === "name" ? tname(t).toLowerCase() : k === "st" ? t.st : t[k] ?? -1;
+  return list().filter((t) => f(t) && (!q || tname(t).toLowerCase().includes(q))).sort((a, b) => (val(a) > val(b) ? 1 : val(a) < val(b) ? -1 : 0) * d);
+};
+
+// ---------- Rail ----------
+function renderRail() {
+  const n = (f) => list().filter(f).length;
+  const nav = (id, lbl, icon, cnt, cls = "") => `<button class="nav" data-nav="${id}" aria-current="${S.view === "torrents" && S.filter === id || S.view === id ? "true" : "false"}">${icon.startsWith("sh-") ? `<svg class="i" aria-hidden="true"><use href="#${icon}"/></svg>` : ic(icon)}<span class="lbl">${lbl}</span>${cnt != null ? `<span class="count ${cls}">${cnt}</span>` : ""}</button>`;
+  const qn = QUAR.filter((q) => !q.restored).length;
+  rail.innerHTML = `
+    <div class="brand"><svg viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="224" fill="#14171c"/><g fill="#e9ecef"><rect x="452" y="214" width="120" height="100" rx="22"/><rect x="452" y="338" width="120" height="100" rx="22"/><rect x="164" y="462" width="120" height="100" rx="22"/><rect x="452" y="462" width="120" height="100" rx="22"/><rect x="740" y="462" width="120" height="100" rx="22"/><rect x="308" y="586" width="120" height="100" rx="22"/><rect x="452" y="586" width="120" height="100" rx="22"/><rect x="596" y="586" width="120" height="100" rx="22"/></g><rect x="452" y="710" width="120" height="100" rx="22" fill="#f5a524"/></svg>LocalTorrent</div>
+    <button class="btn primary add-btn" data-act="add" title="Dodaj torrent (Ctrl+N)">${ic("i-plus")} Dodaj torrent</button>
+    <div class="cap" id="cap-t">Torrenty</div>
+    <div role="group" aria-labelledby="cap-t">
+      ${FILTERS.map(([id, l, i, f]) => { const c = n(f); return nav(id, l, i, c, id === "error" && c ? "alert" : id === "security" && c ? "warn" : ""); }).join("")}
+    </div>
+    <div class="cap" id="cap-x">Zarządzanie</div>
+    <div role="group" aria-labelledby="cap-x">
+      ${nav("queue", "Kolejka", "i-stack", null)}
+      ${nav("quarantine", "Kwarantanna", "i-box", qn, qn ? "warn" : "")}
+      ${nav("settings", "Ustawienia", "i-gear", null)}
+    </div>
+    <div class="rail-foot"><span>Wersja 0.7.0 · alfa</span></div>`;
+}
+
+// ---------- Torrents view ----------
+function renderTorrents() {
+  const v = visible();
+  const sel = [...S.sel].filter((id) => list().some((t) => t.id === id));
+  const one = sel.length === 1 ? T.find((t) => t.id === sel[0]) : null;
+  const th = (k, l, cls, aria) => `<th class="${cls}" ${S.sort.key === k ? `aria-sort="${S.sort.dir > 0 ? "ascending" : "descending"}"` : ""}><button data-sort="${k}" ${aria ? `aria-label="${aria}"` : ""}>${l}${S.sort.key === k ? `<span class="arrow" aria-hidden="true">${S.sort.dir > 0 ? "▲" : "▼"}</span>` : ""}</button></th>`;
+  const fl = FILTERS.find((x) => x[0] === S.filter)[1];
+  const rows = v.map((t) => {
+    const s = S.sel.has(t.id), g = goalOf(t);
+    return `<tr data-id="${t.id}" aria-selected="${s}" tabindex="${(S.focus ?? v[0]?.id) === t.id ? 0 : -1}">
+      <td class="c-q r"><span class="qpos">${t.q}</span></td>
+      <td class="c-name"><div class="tname ellip" title="${esc(tname(t))}">${esc(tname(t))}</div><div class="tsub"><span class="num">${t.size ? bytes(t.size) : "magnet · " + short(t.id)}</span>${t.path !== DL ? `<span>· ${esc(t.path)}</span>` : ""}</div></td>
+      <td class="c-prog"><div class="prog"><div class="pct num"><span>${t.st === "meta" ? "—" : pct(t.p)}</span><span class="dim">${t.st === "downloading" || t.st === "paused" || t.st === "error" || t.st === "checking" ? bytes(t.size * t.p) : ""}</span></div>${bar(t)}</div></td>
+      <td class="c-state">${chip(t)}</td>
+      <td class="c-down r num">${speed(t.down)}</td>
+      <td class="c-up r num">${speed(t.up)}</td>
+      <td class="c-eta r num">${t.eta ? dur(t.eta) : "—"}</td>
+      <td class="c-ratio r num">${t.size ? nf2.format(t.ratio) : "—"}${g && (t.st === "seeding" || t.st === "completed") ? `<span class="dim"> / ${nf1.format(g)}</span>` : ""}</td>
+      <td class="c-peers r num">${t.peers || "—"}</td>
+      <td class="c-dg">${badge(t)}</td></tr>`;
+  }).join("");
+  const banner = S.ifaceDown
+    ? `<div class="banner err" role="alert">${ic("i-net")}<p><b>Interfejs NordLynx jest niedostępny.</b> Wszystkie transfery wstrzymano (kill switch). Wznowią się automatycznie, gdy interfejs wróci.</p><button class="btn sm" data-nav="settings" data-sec="network">Ustawienia sieci</button></div>`
+    : S.empty ? "" : `<div class="banner warn" role="status">${ic("i-folder")}<p><b>Brak folderu E:\\Filmy.</b> 1 torrent zatrzymany. Podłącz dysk ponownie, a potem wznów torrent.</p><button class="btn sm" data-act="retry">Wznów</button><button class="btn ghost icon sm" data-act="dismiss" aria-label="Zamknij powiadomienie">${ic("i-x", "sm")}</button></div>`;
+  const canMove = sel.length > 0;
+  main.innerHTML = `
+    <div class="content">
+      <div class="toolbar" role="toolbar" aria-label="Akcje torrentów">
+        <h1>${fl}</h1>
+        <span class="selinfo" aria-live="polite">${sel.length ? `Zaznaczono: ${sel.length}` : `${v.length} na liście`}</span>
+        <span class="sep"></span>
+        <button class="btn icon" data-act="resume" ${sel.length ? "" : "disabled"} title="Wznów (Ctrl+R)" aria-label="Wznów">${ic("i-play")}</button>
+        <button class="btn icon" data-act="pause" ${sel.length ? "" : "disabled"} title="Wstrzymaj (Ctrl+P)" aria-label="Wstrzymaj">${ic("i-pause")}</button>
+        <button class="btn icon" data-act="up" ${canMove ? "" : "disabled"} title="W górę kolejki (Alt+↑)" aria-label="W górę kolejki">${ic("i-chevup")}</button>
+        <button class="btn icon" data-act="downq" ${canMove ? "" : "disabled"} title="W dół kolejki (Alt+↓)" aria-label="W dół kolejki">${ic("i-chevdown")}</button>
+        <button class="btn icon" data-act="remove" ${sel.length ? "" : "disabled"} title="Usuń (Delete)" aria-label="Usuń">${ic("i-trash")}</button>
+        <span class="spacer"></span>
+        <label class="search">${ic("i-search")}<input id="q" type="search" placeholder="Szukaj po nazwie" aria-label="Szukaj po nazwie" value="${esc(S.query)}"></label>
+      </div>
+      ${banner}
+      <div class="table-wrap">
+        ${v.length ? `<table class="list" role="grid" aria-multiselectable="true" aria-label="Torrenty, ${fl}" aria-rowcount="${v.length}">
+          <thead><tr>${th("q", "#", "c-q r", "Pozycja w kolejce")}${th("name", "Nazwa", "c-name")}${th("p", "Postęp", "c-prog")}${th("st", "Stan", "c-state")}${th("down", "↓", "c-down r", "Pobieranie")}${th("up", "↑", "c-up r", "Wysyłanie")}${th("eta", "ETA", "c-eta r", "Pozostały czas")}${th("ratio", "Ratio", "c-ratio r")}${th("peers", "Peery", "c-peers r")}${th("dg", `<svg class="i sm" aria-hidden="true"><use href="#sh-none"/></svg><span class="lbl">DeepGuard</span>`, "c-dg", "DeepGuard")}</tr></thead>
+          <tbody>${rows}</tbody></table>`
+        : S.empty ? `<div class="empty"><h2>Nic tu jeszcze nie ma</h2><p>Wklej link magnet albo upuść plik .torrent w dowolnym miejscu okna.</p><p><button class="btn primary" data-act="add">${ic("i-plus")} Dodaj torrent</button></p><p class="hint">Skrót: Ctrl+N. Pliki trafią do ${esc(DL)}.</p></div>`
+        : `<div class="empty"><h2>Brak pasujących torrentów</h2><p>Filtr „${fl}”${S.query ? ` i wyszukiwanie „${esc(S.query)}”` : ""} nie zwraca wyników.</p><p><button class="btn" data-nav="all">Pokaż wszystkie</button></p></div>`}
+      </div>
+    </div>
+    <aside class="drawer" id="drawer" aria-label="Szczegóły" ${sel.length ? "" : "hidden"}>${one ? drawer(one) : sel.length ? multi(sel) : ""}</aside>`;
+}
+
+function multi(sel) {
+  const ts = sel.map((id) => T.find((t) => t.id === id));
+  return `<div class="dhead"><div class="row1"><h2>Zaznaczono ${ts.length} torrenty</h2><button class="btn ghost icon" data-act="close" aria-label="Zamknij szczegóły (Esc)">${ic("i-x")}</button></div></div>
+  <div class="pane multi"><div class="stats"><div class="stat"><span class="k">Łączny rozmiar</span><span class="v num">${bytes(ts.reduce((a, t) => a + t.size, 0))}</span></div><div class="stat"><span class="k">↓ / ↑ teraz</span><span class="v num">${speed(ts.reduce((a, t) => a + t.down, 0))} <small>/ ${speed(ts.reduce((a, t) => a + t.up, 0))}</small></span></div></div>
+  <div class="card"><div class="acts"><button class="btn" data-act="resume">${ic("i-play")} Wznów wszystkie</button><button class="btn" data-act="pause">${ic("i-pause")} Wstrzymaj wszystkie</button><button class="btn" data-act="remove">${ic("i-trash")} Usuń…</button></div><p class="hint">Akcje wykonują się po kolei dla każdego torrenta. Błędy pokażą się przy konkretnych pozycjach.</p></div></div>`;
+}
+
+// ---------- Drawer ----------
+const TABS = [["overview", "Przegląd"], ["files", "Pliki"], ["peers", "Peery"], ["security", "Bezpieczeństwo"], ["options", "Opcje"]];
+function drawer(t) {
+  const tabDot = (k) => k === "security" && ["sus", "mal", "ns"].includes(t.dg) ? `<span class="dot" style="--c:var(${t.dg === "mal" ? "--c-err" : t.dg === "sus" ? "--c-warn" : "--fg-3"})" aria-hidden="true"></span>` : "";
+  return `<div class="dhead">
+      <div class="row1"><h2 id="dtitle">${esc(tname(t))}</h2><button class="btn ghost icon" data-act="close" aria-label="Zamknij szczegóły (Esc)">${ic("i-x")}</button></div>
+      <div class="row2">${chip(t)}${badge(t)}<span class="spacer"></span>
+        ${t.st === "paused" || t.st === "error" || t.st === "queued" ? `<button class="btn sm" data-act="resume">${ic("i-play", "sm")} Wznów</button>` : `<button class="btn sm" data-act="pause" ${t.st === "completed" ? "disabled" : ""}>${ic("i-pause", "sm")} Wstrzymaj</button>`}
+        <button class="btn sm icon" data-act="ctx" aria-label="Więcej akcji" aria-haspopup="menu">${ic("i-dots", "sm")}</button></div>
+    </div>
+    <div class="tabs" role="tablist" aria-labelledby="dtitle">${TABS.map(([k, l]) => `<button class="tab" role="tab" id="tab-${k}" aria-controls="pane" aria-selected="${S.tab === k}" tabindex="${S.tab === k ? 0 : -1}" data-tab="${k}">${l}${tabDot(k)}</button>`).join("")}</div>
+    <div class="pane" id="pane" role="tabpanel" aria-labelledby="tab-${S.tab}">${({ overview, files, peers, security, options })[S.tab](t)}</div>`;
+}
+
+function overview(t) {
+  const g = goalOf(t), goalMin = t.goalMin ?? (S.settings.minOn ? S.settings.minutes : null);
+  const err = t.st === "error" ? `<div class="card err" role="alert"><div class="t">${ic("i-alert")} ${ERR[t.err][0]}</div><p>${esc(ERR[t.err][1])}</p><div class="acts"><button class="btn sm" data-act="resume">Spróbuj ponownie</button></div><details class="tech"><summary>Szczegóły techniczne</summary><code>${t.err}\n${ERR[t.err][2]}</code></details></div>` : "";
+  const meta = t.st === "meta" ? `<div class="card"><div class="t">${ic("i-dots")} Czekam na metadane od peerów</div><p class="hint">Połączono z 3 peerami. Po pobraniu metadanych pojawi się lista plików. Limit czasu: 10 min.</p></div>` : "";
+  return `${err}${meta}
+    <div class="hero"><div class="big">${t.st === "meta" ? "—" : pct(t.p)} <small class="num">${t.size ? bytes(t.size * t.p) + " z " + bytes(t.size) : ""}</small></div>${bar(t, true)}
+      <div class="hint">${t.st === "downloading" ? `Pozostało ok. ${dur(t.eta)} przy ${speed(t.down)}` : t.st === "checking" ? "Sprawdzanie zapisanych danych (48%)…" : t.st === "queued" ? `Czeka na wolny slot pobierania (${S.settings.maxDl} z ${S.settings.maxDl} zajęte)` : t.st === "completed" ? "Cel seedowania osiągnięty. Torrent nie wysyła już danych." : ""}</div></div>
+    <div class="stats">
+      <div class="stat"><span class="k">Ratio</span><span class="v num">${nf2.format(t.ratio)} ${g ? `<small>/ cel ${nf1.format(g)}${t.goal ? "" : " (globalny)"}</small>` : ""}</span>${g ? `<div class="goal" aria-hidden="true"><i style="width:${Math.min(100, t.ratio / g * 100)}%"></i></div>` : ""}</div>
+      <div class="stat"><span class="k">Czas seedowania</span><span class="v num">${t.seed ? dur(t.seed) : "—"} ${goalMin ? `<small>/ ${dur(goalMin * 60)}</small>` : ""}</span>${goalMin && t.seed ? `<div class="goal" aria-hidden="true"><i style="width:${Math.min(100, t.seed / 60 / goalMin * 100)}%"></i></div>` : ""}</div>
+      <div class="stat"><span class="k">Pobrano łącznie</span><span class="v num">${bytes(t.dlT)}</span></div>
+      <div class="stat"><span class="k">Wysłano łącznie</span><span class="v num">${bytes(t.upT)}</span></div>
+      <div class="stat"><span class="k">↓ Pobieranie</span><span class="v num">${speed(t.down)}</span></div>
+      <div class="stat"><span class="k">↑ Wysyłanie</span><span class="v num">${speed(t.up)}</span></div>
+    </div>
+    <dl class="kv">
+      <dt>Folder zapisu</dt><dd class="mono">${esc(t.path)}</dd>
+      <dt>Peery</dt><dd class="num">${t.peers || "—"}</dd>
+      <dt>Pozycja w kolejce</dt><dd class="num">${t.q} <button class="btn ghost icon sm" data-act="up" aria-label="W górę kolejki">${ic("i-chevup", "sm")}</button><button class="btn ghost icon sm" data-act="downq" aria-label="W dół kolejki">${ic("i-chevdown", "sm")}</button></dd>
+      <dt>Nieudane hashe</dt><dd class="num">${t.id.startsWith("3b") ? "2 <span class='hint'>(fragmenty pobrano ponownie)</span>" : "0"}</dd>
+      <dt>Info-hash</dt><dd class="mono">${t.id} <button class="btn ghost icon sm" data-act="copy" aria-label="Kopiuj info-hash">${ic("i-copy", "sm")}</button></dd>
+    </dl>`;
+}
+
+function files(t) {
+  if (!t.files) return `<div class="empty" style="padding:32px 0"><p>Lista plików pojawi się po pobraniu metadanych.</p></div>`;
+  const draft = S.fileDraft?.id === t.id ? S.fileDraft.sel : t.files.map((f) => f[3]);
+  const nSel = draft.filter(Boolean).length, selBytes = t.files.reduce((a, f, i) => a + (draft[i] ? f[1] : 0), 0);
+  const selectable = t.files.map((f) => f[4] !== "q");
+  const all = t.files.every((f, i) => !selectable[i] || draft[i]);
+  const changed = draft.some((v, i) => v !== t.files[i][3]);
+  const rows = t.files.map((f, i) => {
+    const parts = f[0].split("/"), base = parts.pop(), dir = parts.length ? parts.join("/") + "/" : "";
+    const last = draft[i] && nSel === 1, q = f[4] === "q";
+    return `<div class="frow ${draft[i] ? "" : "off"}"><input type="checkbox" data-file="${i}" ${draft[i] ? "checked" : ""} ${last || q ? "disabled" : ""} aria-label="Pobieraj ${esc(f[0])}" ${last ? `title="Musi zostać wybrany co najmniej jeden plik"` : q ? `title="Plik w kwarantannie. Przywróć go w widoku Kwarantanna."` : ""}>
+      <div class="path"><div class="ellip" title="${esc(f[0])}"><span class="dir">${esc(dir)}</span>${esc(base)}</div>${q ? `<span class="tag">${ic("i-lock", "sm")} W kwarantannie</span>` : ""}</div>
+      <span class="r num">${bytes(f[1])}</span><span class="r num">${draft[i] || f[2] ? pct(f[2]) : "—"}</span></div>`;
+  }).join("");
+  return `<div class="filesum"><label class="check"><input type="checkbox" data-file="all" ${all ? "checked" : ""} aria-label="Zaznacz wszystkie pliki"> Wszystkie</label><span class="spacer"></span><span class="num">Wybrano ${nSel} z ${t.files.length} · ${bytes(selBytes)}</span></div>
+    <div class="files" role="group" aria-label="Pliki torrenta"><div class="frow head"><span></span><span>Plik</span><span class="r">Rozmiar</span><span class="r">Postęp</span></div>${rows}</div>
+    ${nSel === 1 ? `<p class="hint">${ic("i-info", "sm")} Ostatniego wybranego pliku nie można odznaczyć. Aby nic nie pobierać, wstrzymaj albo usuń torrent.</p>` : ""}
+    ${changed ? `<div class="applybar" role="status"><p>Zmieniono wybór plików. Odznaczone pliki nie będą pobierane ani seedowane; już pobrane dane zostają na dysku.</p><button class="btn sm" data-act="filesUndo">Cofnij</button><button class="btn primary sm" data-act="filesApply">Zastosuj</button></div>` : ""}`;
+}
+
+function peers(t) {
+  if (!t.peers) return `<div class="empty" style="padding:32px 0"><p>${t.st === "paused" || t.st === "completed" || t.st === "queued" ? "Torrent nie jest aktywny, więc nie ma połączeń." : "Brak połączonych peerów."}</p></div>`;
+  const cl = ["qBittorrent 5.1.2", "Transmission 4.0.6", "rqbit 9.1.0", "Deluge 2.2", null, "libtorrent 2.0.11"];
+  const rows = Array.from({ length: Math.min(t.peers, 9) }, (_, i) => `<tr><td class="mono">203.0.113.${14 + i * 7}:${51000 + i * 13}</td><td>${cl[i % 6] ?? "<span class='dim'>nieznany</span>"}</td><td>${i % 3 ? "TCP" : "uTP"}</td><td class="r num">${bytes((t.dlT || t.size) / (i + 5))}</td><td class="r num">${bytes((t.upT + 1 * MB) / (i + 7))}</td></tr>`).join("");
+  return `<p class="hint">${t.peers} połączonych${t.peers > 9 ? " · pokazano 9 z największym transferem" : ""}. Odświeżane co 2 s.</p>
+    <table class="simple"><thead><tr><th>Adres</th><th>Klient</th><th>Poł.</th><th class="r">Odebrano</th><th class="r">Wysłano</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+// Security report per file. Layers: type ID, heuristics, archives, YARA, antivirus (AMSI provider name).
+const L = (st, text, f) => ({ st, text, f });
+function report(t) {
+  const ok = (x) => L("ok", x);
+  if (t.dg === "none") return { v: "none", files: t.files.map((f) => ({ path: f[0], v: "none", layers: [
+      ["Typ pliku", ok(/\.iso$/.test(f[0]) ? "Obraz ISO 9660, zgodny z rozszerzeniem" : /\.mp4$/.test(f[0]) ? "Wideo MP4, zgodne z rozszerzeniem" : /\.png$/.test(f[0]) ? "Obraz PNG, zgodny z rozszerzeniem" : "Tekst, zgodny z rozszerzeniem")],
+      ["Heurystyki", ok("Brak uwag")], ["Archiwa", L("no", "Nie dotyczy (to nie jest archiwum)")], ["YARA", ok("Brak dopasowań")], ["Antywirus", ok(`${AV}: nie wykryto`)]] })) };
+  if (t.dg === "ns") return { v: "ns", files: [
+      { path: t.files[0][0], v: "ns", layers: [["Typ pliku", ok("Instalator MSI (OLE), zgodny z rozszerzeniem")], ["Heurystyki", ok("Plik wykonywalny pasuje do torrenta z oprogramowaniem")], ["Archiwa", L("part", "Sprawdzono 412 z 431 wpisów: limit czasu archiwum")], ["YARA", ok("Brak dopasowań")], ["Antywirus", L("no", `Nie przeskanowano: ${AV} zwrócił błąd (HRESULT 0x80070005)`)]] },
+      { path: t.files[1][0], v: "none", layers: [["Typ pliku", ok("Tekst")], ["Heurystyki", ok("Brak uwag")], ["Archiwa", L("no", "Nie dotyczy")], ["YARA", ok("Brak dopasowań")], ["Antywirus", ok(`${AV}: nie wykryto`)]] }] };
+  if (t.dg === "sus") return { v: "sus", files: [
+      { path: "The.General.1926.720p.mp4.exe", v: "sus", sha: "8b1a9953c4611296a827abf8c47804d7a2c3f1e0b9d8e7f6a5b4c3d2e1f0a9b8", layers: [
+        ["Typ pliku", L("hit", "Program Windows (PE), a nazwa udaje wideo .mp4", { sev: "warn", id: "heuristic.type_mismatch" })],
+        ["Heurystyki", L("hit", "Podwójne rozszerzenie „.mp4.exe”; plik wykonywalny w torrencie z filmem", { sev: "warn", id: "heuristic.double_extension · heuristic.exec_in_media" })],
+        ["Archiwa", L("no", "Nie dotyczy")], ["YARA", ok("Brak dopasowań")], ["Antywirus", ok(`${AV}: nie wykryto`)]] },
+      { path: "The.General.1926.720p.mp4", v: "none", layers: [["Typ pliku", ok("Wideo MP4, zgodne z rozszerzeniem")], ["Heurystyki", ok("Brak uwag")], ["Archiwa", L("no", "Nie dotyczy")], ["YARA", ok("Brak dopasowań")], ["Antywirus", ok(`${AV}: nie wykryto`)]] }] };
+  if (t.dg === "mal") return { v: "mal", files: [
+      { path: "Templates-Installer.exe", v: "mal", q: 14, sha: QUAR[0].sha, layers: [
+        ["Typ pliku", ok("Program Windows (PE), zgodny z rozszerzeniem")], ["Heurystyki", L("hit", "Plik wykonywalny w paczce szablonów dokumentów", { sev: "warn", id: "heuristic.exec_in_documents" })],
+        ["Archiwa", L("no", "Nie dotyczy")], ["YARA", L("hit", "Reguła EICAR_Test_File (wysoka ważność)", { sev: "err", id: "yara.EICAR_Test_File" })],
+        ["Antywirus", L("hit", `${AV}: wykryto EICAR-Test-File`, { sev: "err", id: "antivirus.amsi" })]] },
+      { path: "templates/letters.zip", v: "none", layers: [["Typ pliku", ok("Archiwum ZIP")], ["Heurystyki", ok("Brak uwag")], ["Archiwa", ok("38 plików, głębokość 1, 1,6× kompresji: w limitach")], ["YARA", ok("Brak dopasowań")], ["Antywirus", ok(`${AV}: nie wykryto`)]] },
+      { path: "templates/invoices.zip", v: "none", layers: [["Typ pliku", ok("Archiwum ZIP")], ["Heurystyki", ok("Brak uwag")], ["Archiwa", ok("52 pliki, głębokość 2, 1,9× kompresji: w limitach")], ["YARA", ok("Brak dopasowań")], ["Antywirus", ok(`${AV}: nie wykryto`)]] }] };
+  return null;
+}
+const VERD = {
+  none: ["sh-none", "--c-seed", "Nie znaleziono znanych zagrożeń", "DeepGuard i antywirus nie znalazły znanych wzorców zagrożeń. To nie jest gwarancja bezpieczeństwa: skanery rozpoznają tylko to, co już znają."],
+  sus: ["sh-sus", "--c-warn", "Podejrzane pliki — zdecyduj sam", "1 plik wygląda nietypowo. Nie przeniesiono go do kwarantanny. Nie uruchamiaj go, jeśli nie wiesz, czym jest."],
+  mal: ["sh-mal", "--c-err", "Wykryto złośliwy plik", "1 plik przeniesiono do kwarantanny i odznaczono, więc nie jest seedowany ani pobierany ponownie. Pozostałe pliki seedują dalej."],
+  ns: ["sh-ns", "--fg-3", "Nie przeskanowano w pełni", "Antywirus nie sprawdził 1 pliku. Pozostałe warstwy nie znalazły zagrożeń, ale wynik jest niepełny. Spróbuj skanować ponownie."],
+};
+function security(t) {
+  if (t.dg === "pend") return `<div class="verdict" style="--c:var(--fg-3)"><svg class="i" aria-hidden="true"><use href="#sh-pend"/></svg><div><h3>Jeszcze nie skanowano</h3><p>DeepGuard sprawdza pliki dopiero po ukończeniu pobierania wybranych plików. Częściowe dane nie są oceniane.</p></div></div>${engines()}`;
+  const r = report(t), [s, c, h, p] = VERD[r.v];
+  const lic = { ok: "i-check", part: "i-alert", no: "i-x", hit: "i-alert" };
+  return `<div class="verdict" style="--c:var(${c})" role="status"><svg class="i" aria-hidden="true"><use href="#${s}"/></svg><div><h3>${h}</h3><p>${p}</p></div></div>
+    <div class="inline"><button class="btn sm" data-act="rescan">${ic("i-sync", "sm")} Skanuj ponownie</button>${r.v === "mal" ? `<button class="btn sm" data-nav="quarantine">${ic("i-box", "sm")} Otwórz kwarantannę</button>` : ""}<span class="hint">Skanowano 26.11.2026, 14:31</span></div>
+    <div>${r.files.map((f, i) => `<details class="fscan" ${f.v !== "none" || i === 0 && r.v === "none" ? "open" : ""}><summary>${ic("i-chev", "chev")}<span class="ellip" title="${esc(f.path)}">${esc(f.path)}</span>${badge({ dg: f.v === "mal" ? "mal" : f.v })}</summary>
+      <div class="layers">${f.layers.map(([n, l]) => `<div class="layer"><span class="ln">${n}</span><span class="${l.st}">${ic(lic[l.st], "sm")}</span><div>${esc(l.text)}${l.f ? `<div class="finding" style="--c:var(${l.f.sev === "err" ? "--c-err" : "--c-warn"})"><span class="id">${l.f.id}</span></div>` : ""}</div></div>`).join("")}
+      ${f.sha ? `<div class="layer"><span class="ln">SHA-256</span><span></span><div class="mono" style="overflow-wrap:anywhere">${f.sha}</div></div>` : ""}
+      ${f.v === "sus" ? `<div class="layer"><span class="ln">Decyzja</span><span></span><div class="inline"><button class="btn sm" data-act="deselect">Nie pobieraj i nie seeduj tego pliku</button></div></div>` : ""}</div></details>`).join("")}</div>
+    ${engines()}`;
+}
+const engines = () => `<div class="engines"><span>Silniki: <b>${S.settings.av ? AV : "antywirus wyłączony w ustawieniach"}</b> · <b>${ENG.yara}</b> · <b>${ENG.rules}</b></span><span>Pliki nie są uruchamiane ani otwierane podczas skanowania.</span></div>`;
+
+function options(t) {
+  const d = S.optDraft[t.id] ?? { custom: !!t.goal, ratio: t.goal ?? 2, minutes: 1440 };
+  return `<fieldset class="card" style="margin:0"><legend class="cap" style="padding:0 4px">Cel seedowania</legend>
+      <label class="check"><input type="radio" name="sg" data-opt="global" ${d.custom ? "" : "checked"}><span>Ustawienia globalne<small>Ratio ${nf1.format(S.settings.ratio)} albo ${dur(S.settings.minutes * 60)}, co nastąpi pierwsze</small></span></label>
+      <label class="check"><input type="radio" name="sg" data-opt="custom" ${d.custom ? "checked" : ""}><span>Własne dla tego torrenta</span></label>
+      <div class="inline" style="padding-left:23px" ${d.custom ? "" : "inert"}>
+        <label class="field"><span class="lab">Ratio</span><input class="input w-num num" type="number" min="0.1" step="0.1" value="${d.ratio}" ${d.custom ? "" : "disabled"}></label>
+        <label class="field"><span class="lab">Czas (min)</span><input class="input w-num num" type="number" min="1" step="10" value="${d.minutes}" ${d.custom ? "" : "disabled"}></label>
+      </div>
+      <p class="hint">Po osiągnięciu celu torrent przechodzi w stan „Ukończony” i przestaje wysyłać. Wznowienie ręczne seeduje dalej.</p>
+      <div class="acts"><button class="btn primary sm" data-act="optSave">Zapisz</button></div></fieldset>
+    <div class="card"><div class="t">Usuwanie</div><div class="acts"><button class="btn sm" data-act="remove">${ic("i-trash", "sm")} Usuń z listy…</button></div><p class="hint">Pliki w kwarantannie nigdy nie są usuwane razem z torrentem.</p></div>`;
+}
+
+// ---------- Queue ----------
+function renderQueue() {
+  const qs = list().filter((t) => !["completed"].includes(t.st)).sort((a, b) => a.q - b.q);
+  const act = qs.filter((t) => ["downloading", "meta"].includes(t.st)).length, seeds = qs.filter((t) => t.st === "seeding").length;
+  const pips = (n, m, c) => `<div class="pips" style="--c:var(${c})" aria-hidden="true">${Array.from({ length: m }, (_, i) => `<i class="${i < n ? "on" : ""}"></i>`).join("")}</div>`;
+  main.innerHTML = `<div class="content"><div class="toolbar"><h1>Kolejka</h1><span class="selinfo">Kolejność decyduje, które torrenty dostaną wolny slot jako pierwsze.</span></div>
+  <div class="page">
+    <section><div class="slots">
+      <div class="slot"><span class="cap">Aktywne pobierania</span><span class="v num">${act} <small>/ ${S.settings.maxDl}</small></span>${pips(act, S.settings.maxDl, "--c-down")}<label class="inline"><span class="hint">Maksymalnie</span><input class="input w-num num" type="number" min="1" max="50" value="${S.settings.maxDl}" data-set="maxDl" aria-label="Maksymalna liczba aktywnych pobierań"></label></div>
+      <div class="slot"><span class="cap">Aktywne seedy</span><span class="v num">${seeds} <small>/ ${S.settings.maxSeed}</small></span>${pips(seeds, S.settings.maxSeed, "--c-seed")}<label class="inline"><span class="hint">Maksymalnie</span><input class="input w-num num" type="number" min="1" max="50" value="${S.settings.maxSeed}" data-set="maxSeed" aria-label="Maksymalna liczba aktywnych seedów"></label></div>
+    </div></section>
+    <section><div class="panel"><table class="simple"><thead><tr><th class="r" style="width:48px">#</th><th>Nazwa</th><th style="width:170px">Stan</th><th style="width:180px">Slot</th><th style="width:150px" class="r">Przesuń</th></tr></thead><tbody>
+    ${qs.map((t, i) => `<tr><td class="r"><span class="qpos">${t.q}</span></td><td><div class="tname ellip" style="max-width:380px">${esc(tname(t))}</div></td><td>${chip(t)}</td>
+      <td class="hint">${["downloading", "meta"].includes(t.st) ? "Używa slotu pobierania" : t.st === "seeding" ? "Używa slotu seeda" : t.st === "queued" ? "Czeka na slot pobierania" : t.st === "paused" ? "Wstrzymany: nie zajmuje slotu" : t.st === "error" ? "Błąd: nie zajmuje slotu" : "Sprawdzanie: nie zajmuje slotu"}</td>
+      <td class="r"><button class="btn ghost icon sm" data-act="top" data-qid="${t.id}" aria-label="Na początek: ${esc(tname(t))}" ${i ? "" : "disabled"}>${ic("i-top", "sm")}</button><button class="btn ghost icon sm" data-act="up" data-qid="${t.id}" aria-label="W górę: ${esc(tname(t))}" ${i ? "" : "disabled"}>${ic("i-chevup", "sm")}</button><button class="btn ghost icon sm" data-act="downq" data-qid="${t.id}" aria-label="W dół: ${esc(tname(t))}" ${i < qs.length - 1 ? "" : "disabled"}>${ic("i-chevdown", "sm")}</button><button class="btn ghost icon sm" data-act="bottom" data-qid="${t.id}" aria-label="Na koniec: ${esc(tname(t))}" ${i < qs.length - 1 ? "" : "disabled"}>${ic("i-bottom", "sm")}</button></td></tr>`).join("")}
+    </tbody></table></div><p class="hint">Ukończone torrenty nie są w kolejce. Klawiatura: zaznacz wiersz na liście torrentów i użyj Alt+↑ / Alt+↓.</p></section>
+  </div></div>`;
+}
+
+// ---------- Quarantine ----------
+function renderQuarantine() {
+  main.innerHTML = `<div class="content"><div class="toolbar"><h1>Kwarantanna</h1><span class="selinfo">W kwarantannie: ${QUAR.filter((q) => !q.restored).length}</span></div>
+  <div class="page"><section>
+    <p class="lead">Pliki uznane za złośliwe są przenoszone tutaj, nigdy usuwane. Leżą bez rozszerzenia w <span class="mono">%LOCALAPPDATA%\\LocalTorrent\\quarantine</span>, więc nie da się ich przypadkowo uruchomić. Torrent ich nie seeduje i nie pobiera ponownie.</p>
+    <div class="panel"><table class="simple"><thead><tr><th>Plik</th><th>Torrent</th><th>Powód</th><th style="width:140px">Data</th><th style="width:200px" class="r">Akcje</th></tr></thead><tbody>
+    ${QUAR.map((q) => `<tr><td><div class="inline" style="flex-wrap:nowrap">${q.restored ? ic("i-file") : `<span class="dg dg-mal">${`<svg class="i" aria-hidden="true"><use href="#sh-mal"/></svg>`}</span>`}<div style="min-width:0"><div class="tname">${esc(q.file)}</div><div class="hint mono ellip" style="max-width:300px" title="${esc(q.orig)}">${esc(q.orig)}</div></div></div></td>
+      <td>${esc(q.tor)}</td><td style="max-width:260px">${esc(q.reason)}</td><td class="num">${q.at}${q.restored ? `<div class="hint">Przywrócono ${q.restored}</div>` : ""}</td>
+      <td class="r"><button class="btn sm" data-act="report" data-q="${q.id}" ${q.torId ? "" : "disabled title='Torrent usunięto; raport niedostępny'"}>Raport</button> ${q.restored ? `<span class="hint">Przywrócony</span>` : `<button class="btn sm" data-act="restore" data-q="${q.id}">Przywróć…</button>`}</td></tr>`).join("")}
+    </tbody></table></div></section></div></div>`;
+}
+
+// ---------- Settings ----------
+const SECS = [["general", "Ogólne", "i-gear"], ["speed", "Prędkość", "i-down"], ["seeding", "Seedowanie", "i-up"], ["queue", "Kolejka", "i-stack"], ["network", "Sieć", "i-net"], ["deepguard", "DeepGuard", "sh-none"]];
+function seg(key, opts) { return `<div class="seg" role="radiogroup">${opts.map(([v, l]) => `<button role="radio" aria-checked="${S.settings[key] === v}" data-seg="${key}" data-v="${v}">${l}</button>`).join("")}</div>`; }
+function tog(key, label, small, restart) { return `<label class="toggle"><input type="checkbox" data-tog="${key}" ${restart ? "data-restart" : ""} ${S.settings[key] ? "checked" : ""}><span class="sw" aria-hidden="true"></span><span>${label}${small ? `<small>${small}</small>` : ""}</span></label>`; }
+function renderSettings() {
+  const s = S.settings, ifc = IFACES.find((i) => i.id === s.iface);
+  const net = !s.iface ? `<div class="netstat off">${ic("i-net", "i")}<div><b>Bez przypięcia</b><div class="hint">Ruch może wyjść dowolnym interfejsem, także poza VPN.</div></div></div>`
+    : S.ifaceDown ? `<div class="netstat down" role="alert">${ic("i-net", "i")}<div><b>Interfejs ${ifc.name} niedostępny — transfery wstrzymane</b><div class="hint">Nic nie zostanie wysłane innym interfejsem.${s.autoResume ? " Wznowimy transfery, gdy interfejs wróci." : " Po powrocie interfejsu wznów torrenty ręcznie."}</div></div></div>`
+    : `<div class="netstat">${ic("i-net", "i")}<div><b>${ifc.vpn ? "VPN połączony" : "Interfejs aktywny"}: ${ifc.name} (${ifc.addr})</b><div class="hint">Cały ruch BitTorrent (peery, DHT, trackery) wychodzi tylko przez ten adres.</div></div></div>`;
+  const body = {
+    general: `<div class="sgroup"><h2>Ogólne</h2>
+      <div class="field"><span class="lab">Język</span>${seg("lang", [["system", "Systemowy"], ["pl", "Polski"], ["en", "English"]])}</div>
+      <div class="field"><span class="lab">Motyw</span>${seg("theme", [["system", "Systemowy"], ["light", "Jasny"], ["dark", "Ciemny"]])}</div>
+      <div class="field"><span class="lab">Domyślny folder pobierania</span><div class="inline"><span class="input mono" style="display:flex;align-items:center;flex:1;min-width:280px">${esc(s.dir)}</span><button class="btn">${ic("i-folder")} Zmień…</button></div><span class="hint">Dotyczy nowych torrentów. Istniejące zostają w swoich folderach.</span></div></div>`,
+    speed: `<div class="sgroup"><h2>Limity prędkości</h2><p class="hint">Działają od razu, dla wszystkich torrentów razem.</p>
+      ${[["down", "Pobieranie"], ["up", "Wysyłanie"]].map(([k, l]) => `<div class="field"><span class="lab">${l}</span><div class="inline"><label class="check"><input type="checkbox" data-lim="${k}" ${s[k] == null ? "checked" : ""}> Bez limitu</label><input class="input w-num num" type="number" min="1" value="${s[k] ?? ""}" ${s[k] == null ? "disabled" : ""} aria-label="${l}, KiB/s"><span class="hint">KiB/s${s[k] ? ` (≈ ${bytes(s[k] * KB)}/s)` : ""}</span></div></div>`).join("")}</div>`,
+    seeding: `<div class="sgroup"><h2>Cele seedowania</h2><p class="hint">Gdy torrent osiągnie którykolwiek włączony cel, przestaje wysyłać i przechodzi w stan „Ukończony”. Każdy torrent może mieć własne cele (Szczegóły → Opcje).</p>
+      <div class="inline"><label class="check"><input type="checkbox" data-tog="ratioOn" ${s.ratioOn ? "checked" : ""}> Ratio</label><input class="input w-num num" type="number" step="0.1" min="0.1" value="${s.ratio}" aria-label="Docelowe ratio"></div>
+      <div class="inline"><label class="check"><input type="checkbox" data-tog="minOn" ${s.minOn ? "checked" : ""}> Czas seedowania</label><input class="input w-num num" type="number" min="1" value="${s.minutes}" aria-label="Czas seedowania w minutach"><span class="hint">min (${dur(s.minutes * 60)})</span></div>
+      <p class="hint">Bez żadnego celu torrenty seedują bez końca.</p></div>`,
+    queue: `<div class="sgroup"><h2>Kolejka</h2>
+      <div class="inline"><label class="field"><span class="lab">Maks. aktywnych pobierań</span><input class="input w-num num" type="number" min="1" value="${s.maxDl}"></label><label class="field"><span class="lab">Maks. aktywnych seedów</span><input class="input w-num num" type="number" min="1" value="${s.maxSeed}"></label></div>
+      <p class="hint">Torrenty ponad limit czekają w stanie „W kolejce”. Kolejność zmienisz w widoku Kolejka.</p></div>`,
+    network: `<div class="sgroup"><h2>Interfejs sieciowy (VPN)</h2>${net}
+      ${S.restart ? `<div class="banner warn" style="border:1px solid var(--line);border-radius:var(--r-md)" role="status">${ic("i-alert")}<p><b>Wymagane ponowne uruchomienie.</b> Zmiany sieci zadziałają po ponownym uruchomieniu LocalTorrent.</p><button class="btn sm primary" data-act="restartApp">Uruchom ponownie</button></div>` : ""}
+      <label class="field"><span class="lab">Przypnij ruch do interfejsu</span><select class="input" data-iface style="max-width:420px"><option value="">Brak — dowolny interfejs</option>${IFACES.map((i) => `<option value="${i.id}" ${s.iface === i.id ? "selected" : ""}>${i.name} — ${i.addr}${i.up ? "" : " (rozłączony)"}</option>`).join("")}</select><span class="hint">Lista z systemu. Gdy interfejs zniknie, wszystko zostanie wstrzymane (kill switch). Zadziała po ponownym uruchomieniu.</span></label>
+      ${tog("autoResume", "Wznawiaj automatycznie po powrocie interfejsu", "Wyłączone: po powrocie VPN torrenty zostają wstrzymane do ręcznego wznowienia.", true)}
+      <details class="tech"><summary>Ograniczenia</summary><code>Zapytania DNS o nazwy trackerów idą przez systemowy resolver i mogą ominąć VPN (tak samo jak w qBittorrent).
+Przypięcie wyłącza UPnP i wykrywanie peerów w sieci lokalnej (LSD).</code></details></div>
+      <div class="sgroup"><h2>Połączenia</h2>
+      <label class="field"><span class="lab">Port nasłuchu</span><input class="input w-num num" type="number" value="${s.port}" data-restart></label>
+      ${tog("dht", "DHT", "Wyszukiwanie peerów bez trackera.", true)}${tog("upnp", "UPnP", "Automatyczne przekierowanie portu w routerze. Niedostępne przy przypięciu do interfejsu.", true)}
+      <p class="hint">${ic("i-info", "sm")} Ustawienia w tej sekcji działają po ponownym uruchomieniu.</p></div>`,
+    deepguard: `<div class="sgroup"><h2>DeepGuard</h2>
+      ${tog("dg", "Skanuj ukończone torrenty", "Typ pliku, heurystyki, archiwa i reguły YARA. Pliki nigdy nie są uruchamiane.")}
+      ${tog("av", "Używaj zainstalowanego antywirusa", `Wykryto: ${AV}. Gdy AMSI nie działa, użyjemy Windows Defender (MpCmdRun), jeśli jest aktywny.`)}
+      <div class="card"><div class="t">${ic("i-info")} Co znaczą wyniki</div><p class="hint">„Nie znaleziono znanych zagrożeń” nie oznacza, że plik jest bezpieczny. Złośliwe pliki trafiają do kwarantanny, podejrzane są tylko oznaczane. LocalTorrent nigdy nie wyłącza ani nie omija Twojego antywirusa.</p></div></div>`,
+  }[S.sec];
+  main.innerHTML = `<div class="content"><div class="toolbar"><h1>Ustawienia</h1><span class="selinfo">Zmiany zapisują się od razu</span></div>
+    <div class="settings"><nav class="snav" aria-label="Sekcje ustawień">${SECS.map(([k, l, i]) => `<button class="nav" data-sec="${k}" aria-current="${S.sec === k}">${i.startsWith("sh-") ? `<svg class="i" aria-hidden="true"><use href="#${i}"/></svg>` : ic(i)}<span class="lbl">${l}</span>${k === "network" && S.restart ? `<span class="count warn" title="Wymaga ponownego uruchomienia">●</span>` : ""}</button>`).join("")}</nav>
+    <div class="sbody">${body}</div></div></div>`;
+}
+
+// ---------- Status bar ----------
+function renderStatus() {
+  const down = S.ifaceDown ? 0 : list().reduce((a, t) => a + t.down, 0), up = S.ifaceDown ? 0 : list().reduce((a, t) => a + t.up, 0);
+  const ifc = IFACES.find((i) => i.id === S.settings.iface);
+  statusBar.innerHTML = `
+    <span class="it" title="Łącznie pobieranie">${ic("i-down", "sm")}<b>${speed(down)}</b></span>
+    <span class="it" title="Łącznie wysyłanie">${ic("i-up", "sm")}<b>${speed(up)}</b>${S.settings.up ? `<span class="dim">limit ${bytes(S.settings.up * KB)}/s</span>` : ""}</span>
+    <span class="sep"></span>
+    <button class="it ${!ifc ? "" : S.ifaceDown ? "bad" : "ok"}" data-nav="settings" data-sec="network">${ic("i-net", "sm")}${!ifc ? "Dowolny interfejs" : S.ifaceDown ? `<b class="bad">${ifc.name} niedostępny — transfery wstrzymane</b>` : `VPN: ${ifc.name} ${ifc.addr}`}</button>
+    <span class="sep"></span>
+    <button class="it ${S.settings.dg ? "ok" : "warn"}" data-nav="settings" data-sec="deepguard"><svg class="i sm" aria-hidden="true"><use href="#${S.settings.dg ? "sh-none" : "sh-ns"}"/></svg>${S.settings.dg ? `DeepGuard aktywny · ${S.settings.av ? "Norton (AMSI)" : "bez antywirusa"}` : "DeepGuard wyłączony"}</button>
+    <span class="spacer"></span>
+    ${S.restart ? `<button class="it warn" data-nav="settings" data-sec="network">${ic("i-alert", "sm")} Wymagane ponowne uruchomienie</button>` : ""}
+    <span class="it dim">DHT ${S.settings.dht ? "włączone" : "wyłączone"} · port ${S.settings.port}</span>`;
+}
+
+// ---------- Render + focus restore ----------
+function render() {
+  const a = document.activeElement, key = a && (a.dataset.id ? `[data-id="${a.dataset.id}"]` : a.id ? "#" + a.id : a.dataset.tab ? `[data-tab="${a.dataset.tab}"]` : a.dataset.nav ? `[data-nav="${a.dataset.nav}"]` : a.dataset.sec ? `.snav [data-sec="${a.dataset.sec}"]` : a.dataset.file ? `[data-file="${a.dataset.file}"]` : a.dataset.seg ? `[data-seg="${a.dataset.seg}"][data-v="${a.dataset.v}"]` : null);
+  renderRail();
+  ({ torrents: renderTorrents, queue: renderQueue, quarantine: renderQuarantine, settings: renderSettings })[S.view]();
+  renderStatus();
+  const all = document.querySelector('[data-file="all"]'), boxes = [...document.querySelectorAll('.files [data-file]:not(:disabled)')];
+  if (all) all.indeterminate = !all.checked && boxes.some((b) => b.checked);
+  if (key) { const el = document.querySelector(key); if (el) { el.focus({ preventScroll: false }); if (el.id === "q") el.setSelectionRange(el.value.length, el.value.length); } }
+}
+
+// ---------- Selection ----------
+function select(id, e) {
+  const v = visible().map((t) => t.id);
+  if (e?.shiftKey && S.anchor) { const [a, b] = [v.indexOf(S.anchor), v.indexOf(id)].sort((x, y) => x - y); if (!e.ctrlKey) S.sel.clear(); v.slice(a, b + 1).forEach((x) => S.sel.add(x)); }
+  else if (e?.ctrlKey) { S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); S.anchor = id; }
+  else { S.sel = new Set([id]); S.anchor = id; }
+  if (S.focus !== id) S.fileDraft = null;
+  S.focus = id; render();
+}
+const toast = (m) => { const el = document.getElementById("toast"); el.textContent = m; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (el.hidden = true), 2600); };
+
+// ---------- Dialogs ----------
+const dlg = document.getElementById("dlg");
+function openDialog(html, label) { dlg.innerHTML = html; dlg.setAttribute("aria-label", label); dlg.showModal(); }
+function addDialog(mode = "file", err = false) {
+  const fl = [["debian-edu-13.2.0-amd64-netinst.iso", 864 * MB, true], ["SHA256SUMS", 0.4 * KB, true], ["SHA256SUMS.sign", 0.8 * KB, false]];
+  openDialog(`<form method="dialog">
+    <div class="dlg-h"><h2>Dodaj torrent</h2><button class="btn ghost icon" value="cancel" aria-label="Zamknij">${ic("i-x")}</button></div>
+    <div class="dlg-b">
+      <div class="seg" role="radiogroup" aria-label="Źródło"><button type="button" role="radio" aria-checked="${mode === "file"}" data-addmode="file">${ic("i-file", "sm")} Plik .torrent</button><button type="button" role="radio" aria-checked="${mode === "magnet"}" data-addmode="magnet">${ic("i-link", "sm")} Link magnet</button></div>
+      ${mode === "magnet" ? `<label class="field"><span class="lab">Link magnet lub info-hash</span><textarea class="input" rows="3" placeholder="magnet:?xt=urn:btih:…" autofocus></textarea><span class="hint">Pliki wybierzesz po pobraniu metadanych, w zakładce Pliki. Do tego czasu nic nie jest zapisywane na dysku.</span></label>`
+      : `<div class="drop">${ic("i-file", "i")}<div style="flex:1;min-width:0"><div class="tname ellip">debian-edu-13.2.0-amd64-netinst.iso.torrent</div><div class="hint">Upuść inny plik .torrent albo</div></div><button type="button" class="btn sm">Wybierz plik…</button></div>
+        <div class="preview"><div class="ph"><span><b>debian-edu-13.2.0-amd64-netinst</b></span><span class="num">Wybrano 2 z 3 · 864,0 MB</span></div>
+        ${fl.map((f, i) => `<div class="frow"><input type="checkbox" ${f[2] ? "checked" : ""} aria-label="Pobieraj ${f[0]}"><div class="path ellip">${f[0]}</div><span class="r num">${bytes(f[1])}</span><span></span></div>`).join("")}</div>
+        <p class="hint">Co najmniej jeden plik musi być wybrany.</p>`}
+      <div class="field"><span class="lab">Zapisz do</span><div class="inline"><span class="input mono" style="display:flex;align-items:center;flex:1">${esc(DL)}</span><button type="button" class="btn">${ic("i-folder")} Zmień…</button></div></div>
+      <label class="check"><input type="checkbox"> <span>Dodaj wstrzymany</span></label>
+      <label class="check"><input type="checkbox" id="useExisting" ${err ? "" : ""}> <span>Użyj istniejących plików<small>Jeśli pliki już są w folderze, sprawdzimy je i pobierzemy tylko brakujące lub uszkodzone fragmenty.</small></span></label>
+      ${err ? `<div class="card err" role="alert"><div class="t">${ic("i-alert")} Plik już istnieje</div><p>W folderze jest już <span class="mono">debian-edu-13.2.0-amd64-netinst.iso</span>. Nic nie nadpisano. Zaznacz „Użyj istniejących plików”, aby go sprawdzić i dokończyć, albo wybierz inny folder.</p></div>` : ""}
+    </div>
+    <div class="dlg-f"><span class="hint left">Ctrl+V wkleja magnet z dowolnego miejsca okna</span><button class="btn" value="cancel">Anuluj</button><button class="btn primary" type="button" data-act="addGo" data-err="${err}">Dodaj</button></div></form>`, "Dodaj torrent");
+}
+function removeDialog() {
+  const n = S.sel.size;
+  openDialog(`<form method="dialog"><div class="dlg-h"><h2>Usunąć ${n === 1 ? "torrent" : n + " torrenty"}?</h2></div>
+    <div class="dlg-b"><p>${n === 1 ? `„${esc(tname(T.find((t) => S.sel.has(t.id))))}” zniknie z listy.` : "Zaznaczone torrenty znikną z listy."}</p>
+    <label class="check"><input type="checkbox" id="delFiles"><span>Usuń także pobrane pliki z dysku<small>Usuwamy tylko pliki należące do torrenta. Pliki w kwarantannie i pliki, które istniały wcześniej, zostają.</small></span></label></div>
+    <div class="dlg-f"><button class="btn" value="cancel" autofocus>Anuluj</button><button class="btn danger" value="ok" data-act="removeGo">Usuń</button></div></form>`, "Usuń torrent");
+}
+function restoreDialog(q) {
+  openDialog(`<form method="dialog"><div class="dlg-h">${`<svg class="i" style="width:24px;height:24px;color:var(--c-err)" aria-hidden="true"><use href="#sh-mal"/></svg>`}<h2>Przywrócić plik z kwarantanny?</h2></div>
+    <div class="dlg-b">
+      <div class="card err"><div class="t">${ic("i-alert")} Ten plik został uznany za złośliwy</div><p>${esc(q.reason)}</p><p class="hint">Przywrócenie nie zmienia tej oceny. Twój antywirus może go ponownie zablokować lub usunąć — to jego prawo, nie omijamy go.</p></div>
+      <dl class="kv"><dt>Plik</dt><dd class="mono">${esc(q.file)}</dd><dt>Wróci do</dt><dd class="mono">${esc(q.orig)}</dd><dt>SHA-256</dt><dd class="mono">${q.sha}</dd></dl>
+      <p>Plik zostanie z powrotem zaznaczony w torrencie, więc będzie też <b>wysyłany innym</b>. Nie otwieraj go, jeśli nie masz pewności, czym jest.</p>
+      <label class="check"><input type="checkbox" id="ack" data-act="ack"><span>Rozumiem ryzyko i chcę przywrócić ten plik</span></label></div>
+    <div class="dlg-f"><button class="btn" value="cancel" autofocus>Zostaw w kwarantannie</button><button class="btn danger" id="restoreGo" value="ok" disabled data-act="restoreGo" data-q="${q.id}">Przywróć plik</button></div></form>`, "Przywróć z kwarantanny");
+}
+
+// ---------- Context menu ----------
+const menu = document.getElementById("menu");
+function openMenu(x, y) {
+  const one = S.sel.size === 1 ? T.find((t) => S.sel.has(t.id)) : null;
+  menu.innerHTML = `
+    <button role="menuitem" data-act="resume">${ic("i-play")} Wznów<span class="kb">Ctrl+R</span></button>
+    <button role="menuitem" data-act="pause">${ic("i-pause")} Wstrzymaj<span class="kb">Ctrl+P</span></button><hr>
+    <button role="menuitem" data-act="top">${ic("i-top")} Na początek kolejki</button>
+    <button role="menuitem" data-act="up">${ic("i-chevup")} W górę kolejki<span class="kb">Alt+↑</span></button>
+    <button role="menuitem" data-act="downq">${ic("i-chevdown")} W dół kolejki<span class="kb">Alt+↓</span></button>
+    <button role="menuitem" data-act="bottom">${ic("i-bottom")} Na koniec kolejki</button><hr>
+    ${one ? `<button role="menuitem" data-act="rescan" ${one.p < 1 ? "disabled" : ""}>${ic("i-sync")} Skanuj ponownie</button>
+    <button role="menuitem" data-act="openSec">${`<svg class="i" aria-hidden="true"><use href="#sh-none"/></svg>`} Raport bezpieczeństwa</button>
+    <button role="menuitem" data-act="copy">${ic("i-copy")} Kopiuj info-hash</button><hr>` : ""}
+    <button role="menuitem" class="danger" data-act="remove">${ic("i-trash")} Usuń…<span class="kb">Delete</span></button>`;
+  menu.hidden = false;
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.min(x, innerWidth - r.width - 8) + "px"; menu.style.top = Math.min(y, innerHeight - r.height - 8) + "px";
+  menu.querySelector("button:not(:disabled)").focus();
+}
+const closeMenu = () => { if (!menu.hidden) { menu.hidden = true; document.querySelector(`tr[data-id="${S.focus}"]`)?.focus(); } };
+
+// ---------- Actions ----------
+function act(name, el) {
+  const sel = T.filter((t) => S.sel.has(t.id));
+  switch (name) {
+    case "add": return addDialog();
+    case "close": S.sel.clear(); render(); return document.querySelector(`tr[data-id="${S.focus}"]`)?.focus();
+    case "pause": sel.forEach((t) => { if (["downloading", "seeding", "queued", "checking", "meta"].includes(t.st)) { t.st = "paused"; t.down = t.up = 0; t.eta = null; t.peers = 0; } }); break;
+    case "resume": case "retry": sel.concat(name === "retry" ? [T[5]] : []).forEach((t) => { if (t.st === "paused" || t.st === "queued") { t.st = t.p >= 1 ? "seeding" : "downloading"; } if (t.st === "error") toast("Folder E:\\Filmy nadal nie istnieje. Podłącz dysk i spróbuj ponownie."); }); break;
+    case "up": case "downq": case "top": case "bottom": {
+      const ord = [...T].sort((a, b) => a.q - b.q), picked = el?.dataset.qid ? new Set([el.dataset.qid]) : S.sel;
+      const ids = ord.filter((t) => picked.has(t.id));
+      if (name === "top" || name === "bottom") { const rest = ord.filter((t) => !picked.has(t.id)); (name === "top" ? ids.concat(rest) : rest.concat(ids)).forEach((t, i) => (t.q = i + 1)); }
+      else { const d = name === "up" ? -1 : 1; (d < 0 ? ids : ids.reverse()).forEach((t) => { const i = ord.indexOf(t), j = i + d; if (j < 0 || j >= ord.length || picked.has(ord[j].id)) return; [ord[i], ord[j]] = [ord[j], ord[i]]; }); ord.forEach((t, i) => (t.q = i + 1)); }
+      break; }
+    case "remove": if (S.sel.size) removeDialog(); return;
+    case "removeGo": T.splice(0, T.length, ...T.filter((t) => !S.sel.has(t.id))); S.sel.clear(); toast("Usunięto z listy."); break;
+    case "ctx": { const r = el.getBoundingClientRect(); return openMenu(r.left - 200, r.bottom + 4); }
+    case "copy": toast("Skopiowano info-hash."); break;
+    case "rescan": toast("Ponowne skanowanie rozpoczęte."); break;
+    case "openSec": S.tab = "security"; break;
+    case "dismiss": el.closest(".banner").remove(); return;
+    case "filesApply": { const t = T.find((x) => x.id === S.fileDraft.id); t.files.forEach((f, i) => (f[3] = S.fileDraft.sel[i])); S.fileDraft = null; toast("Zapisano wybór plików."); break; }
+    case "filesUndo": S.fileDraft = null; break;
+    case "deselect": { const t = T.find((x) => S.sel.has(x.id)); t.files[1][3] = false; toast("Plik odznaczony: nie będzie pobierany ani seedowany."); break; }
+    case "optSave": toast("Zapisano cel seedowania."); break;
+    case "restore": return restoreDialog(QUAR.find((q) => q.id === +el.dataset.q));
+    case "ack": document.getElementById("restoreGo").disabled = !el.checked; return;
+    case "restoreGo": { const q = QUAR.find((x) => x.id === +el.dataset.q); q.restored = "26.11.2026, 15:10"; toast("Przywrócono plik. Ocena „złośliwy” pozostaje w raporcie."); break; }
+    case "report": { const q = QUAR.find((x) => x.id === +el.dataset.q); S.view = "torrents"; S.filter = "all"; S.sel = new Set([q.torId]); S.focus = q.torId; S.tab = "security"; break; }
+    case "addGo": if (el.dataset.err === "false" && !document.getElementById("useExisting")?.checked && dlg.querySelector('[data-addmode="file"]').getAttribute("aria-checked") === "true") return addDialog("file", true); dlg.close(); toast("Dodano torrent."); break;
+    case "restartApp": S.restart = false; toast("Makieta: tutaj aplikacja uruchomi się ponownie."); break;
+  }
+  render();
+}
+
+// ---------- Events ----------
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button, [data-act]");
+  if (!menu.contains(e.target)) closeMenu(); else if (b) { menu.hidden = true; }
+  const row = e.target.closest("tr[data-id]");
+  if (row && !b) return select(row.dataset.id, e);
+  if (!b) return;
+  if (b.dataset.demo) {
+    const d = b.dataset.demo;
+    if (d === "theme") { S.settings.theme = S.settings.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = S.settings.theme; }
+    if (d === "iface") S.ifaceDown = !S.ifaceDown;
+    if (d === "empty") { S.empty = !S.empty; S.sel.clear(); S.view = "torrents"; S.filter = "all"; }
+    if (d === "hide") return document.getElementById("demo").remove();
+    return render();
+  }
+  if (b.dataset.nav) {
+    const n = b.dataset.nav;
+    if (["queue", "quarantine", "settings"].includes(n)) { S.view = n; if (b.dataset.sec) S.sec = b.dataset.sec; } else { S.view = "torrents"; S.filter = n; }
+    return render();
+  }
+  if (b.dataset.sec) { S.sec = b.dataset.sec; return render(); }
+  if (b.dataset.sort) { const k = b.dataset.sort; S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : 1 }; return render(); }
+  if (b.dataset.tab) { S.tab = b.dataset.tab; return render(); }
+  if (b.dataset.seg) { S.settings[b.dataset.seg] = b.dataset.v; if (b.dataset.seg === "theme") document.documentElement.dataset.theme = b.dataset.v === "system" ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : b.dataset.v; return render(); }
+  if (b.dataset.addmode) return addDialog(b.dataset.addmode);
+  if (b.dataset.act) act(b.dataset.act, b);
+});
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (el.dataset.file) {
+    const t = T.find((x) => x.id === S.focus);
+    if (!S.fileDraft || S.fileDraft.id !== t.id) S.fileDraft = { id: t.id, sel: t.files.map((f) => f[3]) };
+    if (el.dataset.file === "all") t.files.forEach((f, i) => { if (f[4] !== "q") S.fileDraft.sel[i] = el.checked || i === t.files.findIndex((g) => g[4] !== "q"); });
+    else S.fileDraft.sel[+el.dataset.file] = el.checked;
+    return render();
+  }
+  if (el.dataset.tog) { S.settings[el.dataset.tog] = el.checked; if (el.hasAttribute("data-restart")) S.restart = true; if (el.dataset.tog === "dg" || el.dataset.tog === "av") toast("Zapisano. Działa od razu."); return render(); }
+  if (el.hasAttribute("data-iface")) { S.settings.iface = el.value || null; S.restart = true; return render(); }
+  if (el.hasAttribute("data-restart")) { S.restart = true; return render(); }
+  if (el.dataset.lim) { S.settings[el.dataset.lim] = el.checked ? null : 1024; return render(); }
+  if (el.dataset.set) { S.settings[el.dataset.set] = Math.max(1, +el.value || 1); return render(); }
+  if (el.dataset.opt) { const t = T.find((x) => x.id === S.focus); S.optDraft[t.id] = { ...(S.optDraft[t.id] ?? { ratio: t.goal ?? 2, minutes: 1440 }), custom: el.dataset.opt === "custom" }; return render(); }
+});
+document.addEventListener("input", (e) => { if (e.target.id === "q") { S.query = e.target.value; render(); } });
+document.addEventListener("contextmenu", (e) => {
+  const row = e.target.closest("tr[data-id]");
+  if (!row) return;
+  e.preventDefault();
+  if (!S.sel.has(row.dataset.id)) select(row.dataset.id);
+  openMenu(e.clientX, e.clientY);
+});
+document.addEventListener("keydown", (e) => {
+  if (!menu.hidden) {
+    const items = [...menu.querySelectorAll("button:not(:disabled)")], i = items.indexOf(document.activeElement);
+    if (e.key === "Escape") { e.preventDefault(); return closeMenu(); }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus(); }
+    if (e.key === "Tab") e.preventDefault();
+    return;
+  }
+  if (dlg.open) return;
+  const row = e.target.closest?.("tr[data-id]");
+  if (e.ctrlKey && e.key.toLowerCase() === "n") { e.preventDefault(); return addDialog(); }
+  if (e.key === "Escape" && S.sel.size && S.view === "torrents") { e.preventDefault(); return act("close"); }
+  const tab = e.target.closest?.("[role=tab]");
+  if (tab && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { const k = TABS.map((x) => x[0]), i = k.indexOf(S.tab); S.tab = k[(i + (e.key === "ArrowRight" ? 1 : -1) + k.length) % k.length]; render(); return document.querySelector(`[data-tab="${S.tab}"]`).focus(); }
+  if (!row) return;
+  const v = visible().map((t) => t.id), i = v.indexOf(row.dataset.id);
+  const go = (j) => { j = Math.max(0, Math.min(v.length - 1, j)); if (e.shiftKey) { select(v[j], { shiftKey: true }); } else { S.focus = v[j]; if (!e.ctrlKey) S.sel = new Set([v[j]]), S.anchor = v[j]; render(); } document.querySelector(`tr[data-id="${v[j]}"]`).focus(); };
+  if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) { e.preventDefault(); return act(e.key === "ArrowUp" ? "up" : "downq"); }
+  if (e.key === "ArrowDown") { e.preventDefault(); go(i + 1); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); go(i - 1); }
+  else if (e.key === "Home") { e.preventDefault(); go(0); }
+  else if (e.key === "End") { e.preventDefault(); go(v.length - 1); }
+  else if (e.key === " " ) { e.preventDefault(); select(v[i], { ctrlKey: true }); }
+  else if (e.ctrlKey && e.key.toLowerCase() === "a") { e.preventDefault(); S.sel = new Set(v); render(); }
+  else if (e.key === "Enter") { e.preventDefault(); if (!S.sel.has(v[i])) select(v[i]); document.querySelector("#drawer [role=tab][aria-selected=true]")?.focus(); }
+  else if (e.key === "Delete") { e.preventDefault(); act("remove"); }
+  else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) { e.preventDefault(); const r = row.getBoundingClientRect(); openMenu(r.left + 160, r.bottom); }
+  else if (e.ctrlKey && e.key.toLowerCase() === "p") { e.preventDefault(); act("pause"); }
+  else if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); act("resume"); }
+});
+dlg.addEventListener("close", () => document.querySelector(`tr[data-id="${S.focus}"]`)?.focus());
+
+// Start with one torrent selected so the drawer is visible on first look.
+S.sel = new Set([T[0].id]); S.focus = T[0].id; S.anchor = T[0].id;
+// Deep links for review, e.g. #view=settings&sec=network&theme=dark or #sel=10&tab=security or #dialog=restore
+const H = new URLSearchParams(location.hash.slice(1));
+if (H.get("theme")) document.documentElement.dataset.theme = S.settings.theme = H.get("theme");
+if (H.get("view")) S.view = H.get("view");
+if (H.get("sec")) S.sec = H.get("sec");
+if (H.get("filter")) S.filter = H.get("filter");
+if (H.get("sel")) { const ids = H.get("sel").split(",").map((i) => T[+i].id); S.sel = new Set(ids); S.focus = S.anchor = ids[0]; }
+if (H.get("none")) S.sel.clear();
+if (H.get("tab")) S.tab = H.get("tab");
+if (H.get("iface") === "down") S.ifaceDown = true;
+if (H.get("restart")) S.restart = true;
+if (H.get("empty")) { S.empty = true; S.sel.clear(); }
+render();
+if (H.get("dialog") === "add") addDialog(H.get("mode") || "file", !!H.get("err"));
+if (H.get("dialog") === "restore") restoreDialog(QUAR[0]);
+if (H.get("dialog") === "remove") removeDialog();
+if (H.get("menu")) openMenu(400, 200);
+</script>
+</body>
+</html>

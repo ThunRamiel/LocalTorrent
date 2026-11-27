@@ -1,10 +1,10 @@
 //! Lifecycle and backend → UI events (contracts.md §4, §6).
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::Serialize;
 
-use super::TorrentId;
+use super::{QuarantineId, TorrentId, Verdict};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -32,6 +32,15 @@ pub struct TorrentSummary {
     pub up_bps: u64,
     pub peers: u32,
     pub eta_secs: Option<u64>,
+    /// A DeepGuard scan is queued or running (E8).
+    pub scanning: bool,
+    /// Verdict of the last DeepGuard scan; `None` = never scanned. `noFindings` means "no
+    /// known threats found", never "safe" (§9).
+    pub verdict: Option<Verdict>,
+    /// 0-based position in the one queue shared by downloads and seeds (§4 Queued).
+    pub queue_position: u32,
+    /// Lifetime uploaded / downloaded (torrent size when nothing was downloaded).
+    pub ratio: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -45,6 +54,7 @@ pub struct StatsEntry {
     pub up_bps: u64,
     pub peers: u32,
     pub eta_secs: Option<u64>,
+    pub ratio: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -88,10 +98,26 @@ pub enum EventKind {
         torrents: Vec<StatsEntry>,
         session: SessionRates,
     },
+    /// DeepGuard started (or queued) a scan of this torrent (E8).
+    ScanStarted {
+        id: TorrentId,
+    },
+    ScanFinished {
+        id: TorrentId,
+        verdict: Verdict,
+    },
+    /// A file with a Malicious verdict was moved to quarantine (never deleted).
+    Quarantined {
+        id: TorrentId,
+        quarantine_id: QuarantineId,
+        file: PathBuf,
+    },
     Resync,
     Notice {
         level: &'static str,
         code: &'static str,
+        /// Interpolated into the translated message, e.g. `interface`, `path`, `id`.
+        params: BTreeMap<&'static str, String>,
     },
 }
 

@@ -12,9 +12,10 @@ use std::sync::Arc;
 use engine::{
     Engine,
     api::{
-        AddOptions, AddSource, EngineConfig, EngineError, EngineEvent, EventKind, PeerInfo,
-        Settings, SettingsPatch, SettingsUpdate, TorrentDetails, TorrentId, TorrentSummary,
-        UiError,
+        AddOptions, AddSource, EngineConfig, EngineError, EngineEvent, EngineInfo, EventKind,
+        FileIndex, NetInterface, NetworkStatus, PeerInfo, QuarantineEntry, QuarantineId, Settings,
+        SettingsPatch, SettingsUpdate, TorrentDetails, TorrentId, TorrentOptions, TorrentSecurity,
+        TorrentSummary, UiError,
     },
 };
 use serde::Serialize;
@@ -97,6 +98,64 @@ fn get_settings(st: State<'_, AppState>) -> Settings {
 #[tauri::command]
 async fn update_settings(st: State<'_, AppState>, patch: SettingsPatch) -> Cmd<SettingsUpdate> {
     Ok(st.engine.update_settings(patch).await?)
+}
+
+#[tauri::command]
+async fn set_file_selection(
+    st: State<'_, AppState>,
+    id: TorrentId,
+    files: Vec<FileIndex>,
+) -> Cmd<()> {
+    Ok(st.engine.set_file_selection(&id, files).await?)
+}
+
+#[tauri::command]
+async fn set_torrent_options(
+    st: State<'_, AppState>,
+    id: TorrentId,
+    options: TorrentOptions,
+) -> Cmd<()> {
+    Ok(st.engine.set_torrent_options(&id, options).await?)
+}
+
+#[tauri::command]
+async fn move_in_queue(st: State<'_, AppState>, id: TorrentId, position: u32) -> Cmd<()> {
+    Ok(st.engine.move_in_queue(&id, position).await?)
+}
+
+#[tauri::command]
+fn list_network_interfaces(st: State<'_, AppState>) -> Cmd<Vec<NetInterface>> {
+    Ok(st.engine.list_network_interfaces()?)
+}
+
+#[tauri::command]
+fn security_report(st: State<'_, AppState>, id: TorrentId) -> Cmd<TorrentSecurity> {
+    Ok(st.engine.security_report(&id)?)
+}
+
+#[tauri::command]
+fn network_status(st: State<'_, AppState>) -> NetworkStatus {
+    st.engine.network_status()
+}
+
+#[tauri::command]
+async fn deepguard_status(st: State<'_, AppState>) -> Cmd<EngineInfo> {
+    Ok(st.engine.deepguard_status().await?)
+}
+
+#[tauri::command]
+async fn rescan(st: State<'_, AppState>, id: TorrentId) -> Cmd<()> {
+    Ok(st.engine.rescan(&id).await?)
+}
+
+#[tauri::command]
+fn list_quarantine(st: State<'_, AppState>) -> Cmd<Vec<QuarantineEntry>> {
+    Ok(st.engine.list_quarantine()?)
+}
+
+#[tauri::command]
+async fn quarantine_restore(st: State<'_, AppState>, quarantine_id: QuarantineId) -> Cmd<()> {
+    Ok(st.engine.quarantine_restore(quarantine_id).await?)
 }
 
 fn invalid(field: &'static str, reason: &str) -> UiError {
@@ -183,6 +242,16 @@ fn main() {
             torrent_peers,
             get_settings,
             update_settings,
+            set_file_selection,
+            set_torrent_options,
+            move_in_queue,
+            list_network_interfaces,
+            security_report,
+            rescan,
+            list_quarantine,
+            quarantine_restore,
+            network_status,
+            deepguard_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LocalTorrent");

@@ -48,12 +48,15 @@ pub(super) fn apply_patch(
     if let Some(v) = patch.theme {
         s.theme = v;
     }
-    // Limits, seeding goals and queue slots apply immediately (the engine re-reads them).
+    // Limits, seeding goals, queue slots and DeepGuard apply immediately (the engine re-reads them).
     if let Some(v) = patch.limits {
         s.limits = v;
     }
     if let Some(v) = patch.seeding {
         s.seeding = v;
+    }
+    if let Some(v) = patch.deepguard {
+        s.deepguard = v;
     }
     if let Some(v) = patch.queue {
         s.queue = v;
@@ -173,5 +176,23 @@ mod tests {
         assert!(serde_json::from_str::<SettingsPatch>(r#"{"bogus": 1}"#).is_err());
         let p: SettingsPatch = serde_json::from_str(r#"{"downloadDir": "relative"}"#).unwrap();
         assert_eq!(apply_patch(&base(), p).unwrap_err().code(), "input.invalid");
+    }
+
+    #[test]
+    fn deepguard_applies_immediately_and_round_trips_json() {
+        let p: SettingsPatch = serde_json::from_str(
+            r#"{"deepguard": {"enabled": true, "autoScan": false, "useAntivirus": false}}"#,
+        )
+        .unwrap();
+        let (s, restart) = apply_patch(&base(), p).unwrap();
+        assert!(restart.is_empty());
+        assert!(!s.deepguard.auto_scan && !s.deepguard.use_antivirus);
+        let back: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        // Settings saved before E8 have no `deepguard`: defaults (all on).
+        let mut v = serde_json::to_value(base()).unwrap();
+        v.as_object_mut().unwrap().remove("deepguard");
+        let old: Settings = serde_json::from_value(v).unwrap();
+        assert!(old.deepguard.enabled && old.deepguard.auto_scan && old.deepguard.use_antivirus);
     }
 }

@@ -1,4 +1,4 @@
-//! Settings v1 (contracts.md §13). Fields for E7/E8 are added in those stages.
+//! Settings v1 (contracts.md §13).
 
 use std::path::PathBuf;
 
@@ -67,6 +67,28 @@ pub struct Network {
     pub kill_switch: bool,
 }
 
+/// DeepGuard (§9, §13, E8). Applies immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Deepguard {
+    /// Off: nothing is scanned, `rescan` is refused.
+    pub enabled: bool,
+    /// Scan each torrent when it completes. Off: only `rescan` scans.
+    pub auto_scan: bool,
+    /// Use the installed antivirus (AMSI, MpCmdRun fallback) as one layer.
+    pub use_antivirus: bool,
+}
+
+impl Default for Deepguard {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_scan: true,
+            use_antivirus: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -87,6 +109,8 @@ pub struct Settings {
     /// Applies on next start.
     #[serde(default)]
     pub network: Network,
+    #[serde(default)]
+    pub deepguard: Deepguard,
 }
 
 impl Settings {
@@ -103,6 +127,7 @@ impl Settings {
             seeding: Seeding::default(),
             queue: Queue::default(),
             network: Network::default(),
+            deepguard: Deepguard::default(),
         }
     }
 }
@@ -122,6 +147,7 @@ pub struct SettingsPatch {
     pub seeding: Option<Seeding>,
     pub queue: Option<Queue>,
     pub network: Option<Network>,
+    pub deepguard: Option<Deepguard>,
 }
 
 #[derive(Debug, Clone, Serialize)]

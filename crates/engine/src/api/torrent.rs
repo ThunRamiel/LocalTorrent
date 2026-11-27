@@ -10,7 +10,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{FileIndex, Settings, TorrentSummary};
+use super::{
+    FileIndex, QuarantineId, ScanRequest, SecurityReport, Settings, TorrentId, TorrentSummary,
+};
 
 /// Read once by `Engine::start`. Changing it needs a new session (§13).
 #[derive(Debug, Clone)]
@@ -32,6 +34,9 @@ pub struct EngineConfig {
     /// adapter up with `list_network_interfaces`. Tests inject one to bind by IP and to
     /// simulate an interface going down.
     pub bind_resolver: Option<BindResolver>,
+    /// Replaces the DeepGuard scanner (E8). `None` = the real multi-layer scanner. Tests inject
+    /// one to produce verdicts (e.g. Malicious) without writing malware samples to disk.
+    pub scanner: Option<ScanHook>,
 }
 
 /// Resolves an interface id to a local address; `None` = the interface or its address is gone.
@@ -56,6 +61,7 @@ impl EngineConfig {
             local_discovery: true,
             initial_peers: Vec::new(),
             bind_resolver: None,
+            scanner: None,
         }
     }
 }
@@ -150,4 +156,54 @@ pub struct PeerInfo {
     pub connection: Option<String>,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
+}
+
+/// A replacement DeepGuard scan. Runs on a blocking thread, like the real scanner.
+#[derive(Clone)]
+pub struct ScanHook(pub Arc<ScanFn>);
+
+pub type ScanFn = dyn Fn(&ScanRequest) -> SecurityReport + Send + Sync;
+
+impl fmt::Debug for ScanHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScanHook(..)")
+    }
+}
+
+/// A file in quarantine (`list_quarantine`, §5, §9). Stored at `<data_dir>\quarantine\<id>`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantineEntry {
+    pub id: QuarantineId,
+    /// `None` only for rows whose torrent id could not be read.
+    pub torrent_id: Option<TorrentId>,
+    pub original_path: PathBuf,
+    /// sha256 of the stored file; restore refuses a file that no longer matches.
+    pub sha256: String,
+    /// Finding ids that caused the quarantine, comma-separated (e.g. `yara.EICAR_Test_File`).
+    pub reason: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// Interface binding state (`network_status`, §12), so the UI knows it at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkStatus {
+    /// `Settings::network.bind_interface` as read at start (binding applies on next start).
+    pub bind_interface: Option<String>,
+    /// The address the session is bound to; `None` when unbound or offline.
+    pub bound_address: Option<String>,
+    /// A session exists, so transfers can run. `false` = the bound interface is down (fail closed).
+    pub online: bool,
+}
+
+/// `security_report` result (§5, E8).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentSecurity {
+    /// A scan is queued or running; `report` is the previous one, if any.
+    pub scanning: bool,
+    /// Latest stored report; `None` = never scanned.
+    pub report: Option<SecurityReport>,
 }

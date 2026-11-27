@@ -1,6 +1,7 @@
 # LocalTorrent: Interface Contracts (E1)
 
 - **Status:** Frozen for E2 (2026-11-26). Changes after this follow `module-contracts.md` §11.
+- **E7/E8 integration (2026-11-27):** §3, §4, §5, §6, §7, §9, §11, §13 updated for the E7/E8 Tauri commands and DeepGuard integration. UI shapes: `ui-api-e7-e8.md`.
 - **Refines:** `module-contracts.md`, which keeps the logical boundaries. This file fixes the concrete interfaces.
 - **Code:** in E2 the types below become `crates/engine/src/api/`, owned by the main session. From then on the code wins, and this doc is updated together with it.
 - **Review:** QA review on 2026-11-26 returned APPROVE WITH CHANGES (20 findings). All of them are applied below. Engine facts were checked against `vendor/rqbit`, librqbit 9.1.0 plus the scheduler patch.
@@ -11,7 +12,7 @@
 - `crates/engine` holds all backend logic, in modules `api` (shared types, error catalog; main session), `core`, `storage`, `deepguard` and `transfer`.
 - `src-tauri` is a thin adapter: Tauri commands become `Engine` calls, and engine events become Tauri events. No business logic.
 - `ui` is React. It talks only to the commands and events in §5–§6.
-- Dependency direction: `src-tauri → engine::api ← engine::{core,storage,deepguard,transfer}`. Modules use each other only through `engine::api` types. No cycles.
+- Dependency direction: `src-tauri → engine::api ← engine::{core,storage,deepguard,transfer}`. Modules use each other only through `engine::api` types. No cycles. Exception (E8): the DeepGuard report types (`SecurityReport`, `Verdict`, ...) are plain data defined in `deepguard` and re-exported from `api`; `core` calls `deepguard::Scanner` and the quarantine move helpers directly, because Core triggers scans (§9).
 
 ## 2. Identity
 
@@ -37,7 +38,9 @@ impl Engine {
     async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<(), EngineError>;
     async fn set_file_selection(&self, id: &TorrentId, files: Vec<FileIndex>) -> Result<(), EngineError>; // E7
     async fn set_torrent_options(&self, id: &TorrentId, o: TorrentOptions) -> Result<(), EngineError>;    // E7: seed ratio/minutes
-    async fn move_in_queue(&self, id: &TorrentId, pos: u32) -> Result<(), EngineError>;                   // E7
+    async fn move_in_queue(&self, id: &TorrentId, pos: u32) -> Result<(), EngineError>;                   // E7: 0-based, one order for downloads and seeds, clamped to the end
+    fn list_network_interfaces(&self) -> Result<Vec<NetInterface>, EngineError>;                           // E7
+    fn network_status(&self) -> NetworkStatus;                                                              // E7: bound interface, address, online
 
     fn list(&self) -> Vec<TorrentSummary>;
     fn details(&self, id: &TorrentId) -> Result<TorrentDetails, EngineError>;   // partial for pending magnets
@@ -47,11 +50,13 @@ impl Engine {
     async fn update_settings(&self, patch: SettingsPatch) -> Result<SettingsUpdate, EngineError>;
 
     // E8
-    fn security_report(&self, id: &TorrentId) -> Result<SecurityReport, EngineError>;
-    async fn rescan(&self, id: &TorrentId) -> Result<(), EngineError>;
-    fn list_quarantine(&self) -> Vec<QuarantineEntry>;
+    fn security_report(&self, id: &TorrentId) -> Result<TorrentSecurity, EngineError>; // { scanning, report: Option<SecurityReport> }
+    async fn rescan(&self, id: &TorrentId) -> Result<(), EngineError>;   // queues; completed torrents only; no-op while scanning
+    fn list_quarantine(&self) -> Result<Vec<QuarantineEntry>, EngineError>; // not restored; survives removal of the torrent
     async fn quarantine_restore(&self, q: QuarantineId) -> Result<(), EngineError>;
+    async fn deepguard_status(&self) -> Result<EngineInfo, EngineError>; // antivirus engine DeepGuard would use now, YARA versions
 }
+// EngineConfig.scanner: Option<ScanHook> replaces the DeepGuard scanner (tests; never set by the app).
 
 enum AddSource { Magnet(String), TorrentFile(Vec<u8>) }
 struct AddOptions { save_path: Option<PathBuf>, paused: bool, files: Option<Vec<FileIndex>>, use_existing_files: bool }
@@ -116,6 +121,7 @@ Mapping (Core's own states take precedence over the engine's):
 
 - `pause` and `resume` are idempotent in Core. librqbit itself fails on pause-in-Paused and pause-in-Error; Core treats those as no-ops.
 - `Completed` survives a restart through `desired_state='completed'` (§11).
+- A DeepGuard scan is **not** a lifecycle state: the torrent keeps seeding while it is scanned. `TorrentSummary` carries `scanning: bool` and `verdict: Verdict | null` (E8), plus `queuePosition` (0-based, §5) and `ratio` (E7).
 
 ## 5. Tauri commands
 
@@ -136,10 +142,15 @@ Commands are snake_case. Every command returns `Result<T, UiError>` (§7). Field
 | `set_torrent_options` | `id, options` | `()` | E7 |
 | `move_in_queue` | `id, position` | `()` | E7 |
 | `list_network_interfaces` | none | `NetInterface[]` | E7 |
-| `security_report` | `id` | `SecurityReport` | E8 |
+| `network_status` | none | `NetworkStatus { bindInterface?, boundAddress?, online }` | E7 |
+| `security_report` | `id` | `TorrentSecurity { scanning, report: SecurityReport | null }` (`null` = never scanned) | E8 |
 | `rescan` | `id` | `()` | E8 |
 | `list_quarantine` | none | `QuarantineEntry[]` | E8 |
 | `quarantine_restore` | `quarantineId` | `()` | E8 |
+| `deepguard_status` | none | `EngineInfo { antivirus?, yaraX, rules }` (`antivirus` null = none usable or turned off) | E8 |
+
+- `move_in_queue`: `position` is 0-based in **one** order shared by downloads and seeds (slots are still counted per class, §13). Out-of-range positions go to the end.
+- Full JSON shapes for the UI: `docs/architecture/ui-api-e7-e8.md`.
 
 ## 6. Events (backend → UI)
 
@@ -151,11 +162,12 @@ All events go on one channel, `engine://event`, as a tagged payload `{ "seq": u6
 | `torrentRemoved` | `id` | after remove |
 | `torrentState` | `id, state, error?` | on every lifecycle transition |
 | `metadataReady` | `id, name, files[]` | magnet resolved |
-| `statsTick` | `full: bool`, `[{ id, progress, down, up, peers, eta? }]`, `session: { down, up }` | every 1 s, only changed torrents; every 10th tick is `full: true` with all torrents |
+| `statsTick` | `full: bool`, `[{ id, totalBytes, progressBytes, downBps, upBps, peers, etaSecs?, ratio }]`, `session: { downBps, upBps }` | every 1 s, only changed torrents; every 10th tick is `full: true` with all torrents |
 | `resync` | none | the backend dropped events for this consumer; the UI must call `list_torrents` |
-| `scanFinished` | `id, verdict` | E8 |
-| `quarantined` | `id, quarantineId, file` | E8 |
-| `notice` | `level, code, params` | for example disk almost full, VPN interface down, a setting that applies on next start |
+| `scanStarted` | `id` | E8: a scan was queued (it may wait for a slot) |
+| `scanFinished` | `id, verdict` | E8: after the report is stored and any quarantine is done |
+| `quarantined` | `id, quarantineId, file` | E8: one per moved file, before `scanFinished` |
+| `notice` | `level, code, params` | for example a failed background write (params from the error, e.g. `path`), bound interface down or up (`interface`). `params` is a string map, possibly empty |
 
 Rules:
 - librqbit has no public event stream; its broadcasts are internal. `core` therefore runs a 1 s sampler over the engine's list and stats, diffs against the previous sample, and emits these events. Transitions caused by our own commands are emitted right away.
@@ -189,9 +201,11 @@ Code catalog v1, which lives in `engine::api::codes` from E2:
 | `storage.permission_denied` | OS error 5 |
 | `storage.file_locked` | OS error 32 or 33 |
 | `storage.blocked_by_av` | write or read refused while antivirus holds or removed the file (best effort: OS error 225, or a file vanishing during a scan) |
-| `storage.file_exists`, `storage.path_invalid`, `storage.partial_delete`, `storage.io` | |
+| `storage.file_exists`, `storage.path_invalid`, `storage.partial_delete`, `storage.io` | (params: `path` for file_exists, `count` for partial_delete) |
+| `storage.path_missing` | the torrent's save folder is gone (unplugged drive); resume retries (params: `path`) |
 | `network.bind_failed`, `network.bind_not_supported`, `network.interface_down` | |
-| `security.defender_unavailable`, `security.defender_error`, `security.scan_failed` | |
+| `security.antivirus_unavailable`, `security.antivirus_error`, `security.scan_failed` | E8 (renamed from `security.defender_*`: the layer uses any AMSI antivirus) |
+| `network.interface_up` | notice only (`NOTICE_CODES`), never an error: the bound interface is back (params: `interface`) |
 | `internal` | a bug, logged at error level with context |
 
 ## 8. Core ↔ Storage (data integrity)
@@ -231,35 +245,40 @@ Contract:
 
 ## 9. Core ↔ DeepGuard
 
-- **Owner:** DeepGuard owns the scan policy, the verdicts and quarantine (records plus moves). Storage provides only the path list and a safe-move helper. `module-contracts.md` is aligned with this.
-- **Trigger:** when a torrent reaches `Seeding` (all selected files verified), and on `rescan`. Partial data is never scanned as final.
+- **Owner:** DeepGuard owns the scan policy, the verdicts and the quarantine moves (`crates/engine/src/deepguard`). Core (`core/security.rs`) triggers scans, persists reports and quarantine records through Storage, and stops/re-adds the torrent around a move. `module-contracts.md` is aligned with this.
+- **Trigger (E8, implemented):** a torrent's observed state becomes `Seeding` and either it came from `Downloading` or it has no stored scan yet (e.g. it completed just before a crash, or it predates E8); and on `rescan`. Only with `deepguard.enabled` and `deepguard.autoScan` (§13). `rescan` needs `enabled` and a complete torrent (librqbit `finished`, Live or Paused); while a scan runs it is a no-op. Partial data is never scanned as final.
+- **Execution:** at most 2 scans at a time (a semaphore), each on a `spawn_blocking` thread; no Core lock is held while scanning, so transfers and commands never wait for a scan. Applying the result takes the command lock. Shutdown and remove abort a pending scan task.
 - **Never:** execute, open with an associated program, or modify a scanned file.
 
 **Layers:**
-1. **Windows Defender.** Run `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation -ReturnHR`. Look for `MpCmdRun.exe` first under `%ProgramData%\Microsoft\Windows Defender\Platform\<newest>\`, then `%ProgramFiles%\Windows Defender\`.
-   - Exit code 2 means "threat found **or scan error**", so it is never treated as a detection on its own. A detection is read from the threat lines in the output. Anything unclear becomes `NotScanned { reason: defender_error }`.
-2. **YARA via `yara-x`.** Bundled, versioned rule sets from vetted open sources, with their licenses documented in E8.
+1. **Antivirus** (`Layer::Antivirus`). The installed antivirus through **AMSI** first (any registered provider: Defender, Norton, ESET, ...), chunked over one AMSI session per file. If no AMSI provider is usable and the Defender service runs, Defender's `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation -ReturnHR` is the fallback (found under `%ProgramData%\Microsoft\Windows Defender\Platform\<newest>\`, then `%ProgramFiles%\Windows Defender\`).
+   - MpCmdRun exit code 2 means "threat found **or scan error**", so it is never treated as a detection on its own; a detection is read from the threat lines in the output.
+   - Not-scanned reasons: `antivirus_unavailable` (no AMSI provider and no Defender, or `useAntivirus` off), `antivirus_error` (the AMSI call failed), `blocked_by_admin` (AMSI_RESULT_BLOCKED_BY_ADMIN: policy blocked the content, no AV verdict), and for the MpCmdRun fallback `defender_unavailable` / `defender_error`.
+   - Finding ids: `antivirus.amsi`, `antivirus.defender`. `EngineInfo.antivirus` names the engine (e.g. `AMSI: Norton ...`), `null` when none was usable.
+2. **YARA via `yara-x`.** Bundled, versioned rule sets (`deepguard/rules`). Only `severity = "high"` rules make a file Malicious.
 3. **Heuristics:**
    - real type versus extension (magic bytes);
-   - double extensions;
+   - double extensions, bidi control characters;
    - executables or scripts inside media-looking torrents;
-   - archive limits (nesting depth, total unpacked size, compression ratio, file count, time). The concrete values are set and tested in E8.
+   - ZIP inspection with limits (nesting depth, total unpacked size, compression ratio, file count, time).
 
 **Verdicts:**
-- The verdict per file and per torrent is a risk level: `NoFindings`, `Low`, `Suspicious`, `Malicious`, or `NotScanned { reason }`.
-- `NoFindings` is shown as "no known threats found", never "safe".
-- Defender real-time protection acts on its own and may block or remove files while we write or read them. We do not prevent it, and we never disable or bypass it. That outcome is reported as `NotScanned { reason: removed_by_av }`, together with the storage code `storage.blocked_by_av`.
+- The verdict per file and per torrent is a risk level: `NoFindings`, `Low`, `Suspicious`, `Malicious`, or `NotScanned { reason }`. The torrent verdict is the worst file verdict, and `NotScanned` ranks above `NoFindings`, so an unscanned file is never hidden behind "no known threats found".
+- `NoFindings` is shown as "no known threats found", never "safe". `Suspicious`, `Low` and `NotScanned` are never shown as safe either.
+- Real-time antivirus acts on its own and may block or remove files while we write or read them. We do not prevent it, and we never disable or bypass it. That outcome is reported as `NotScanned { reason: removed_by_av }`, together with the storage code `storage.blocked_by_av`.
 
-**Quarantine:**
+**Persistence (E8):** only the latest scan per torrent is kept: `scans` rows are replaced atomically (one row per scanned file, §11). `security_report` rebuilds the report from them (with `scannedAt`); restored torrents get their verdict back at start.
+
+**Quarantine (E8, implemented):**
 - `Malicious` triggers quarantine; `Suspicious` flags and explains the file, and the user decides.
-- Quarantine steps:
-  1. Deselect that file in the torrent (persisted), so it is neither seeded nor re-downloaded after a restart.
-  2. If the torrent cannot continue without that file, pause it.
-  3. Move the file to `%LOCALAPPDATA%\LocalTorrent\quarantine\<QuarantineId>`, with no extension.
-  4. If the move crosses volumes: copy, verify the sha256, then delete the source.
-  5. Record the original path and the sha256.
-- Files are moved, never deleted. Restore is an explicit user action and also reselects the file.
-- Optionally (E8), downloaded files get a `Zone.Identifier` (Mark-of-the-Web) stream, so Windows SmartScreen warns when one is opened.
+- Steps, under the command lock:
+  1. Take the torrent out of librqbit (`delete` without files), so it neither serves the file nor keeps a handle to it.
+  2. Per Malicious file: insert the record (original path, sha256, reason = High finding ids) **before** the move, so a crash never leaves a moved file without a record; then move the file to `%LOCALAPPDATA%\LocalTorrent\quarantine\<QuarantineId>` (no extension, never overwriting; across volumes: copy, fsync, verify sha256, then delete the source), off the async runtime. A failed move deletes the record and leaves the file in place (notice with the error code).
+  3. Deselect the moved files (persisted `only_files`) and re-add the torrent paused; a full re-check follows and `enforce` resumes it if it should run. If no file is left, the torrent is not re-added and stays `Paused` (persisted).
+  4. Emit `quarantined` per file, then `scanFinished`.
+- librqbit recreates a deselected file as a placeholder at the original path (full length, zeros except bytes of pieces shared with selected files). Known limit: those shared-piece bytes (less than one piece) of the quarantined file can be written again.
+- Files are moved, never deleted. Restore is an explicit user action (`quarantine_restore`): it takes the torrent out of librqbit, replaces the placeholder only when the path is that torrent's own deselected file (otherwise only an empty file), moves the file back after verifying its recorded sha256 (never overwriting other data), marks the record restored, reselects the file and re-adds the torrent (full re-check). Quarantine records have no foreign key: they survive removal of the torrent, and restore then only moves the file back.
+- Not done in E8: the optional `Zone.Identifier` (Mark-of-the-Web) stream on downloaded files (the helper exists in `deepguard::mark_of_the_web`, not wired).
 
 ## 10. Core ↔ Smart Transfer (E9)
 
@@ -269,7 +288,7 @@ Contract:
 - Note for E9: the patch builds the queued-piece list under the lock on every request, even with `DefaultScheduler` (`piece_tracker.rs:171-189`). This cost has not been measured yet. Benchmark it, or make the list lazy.
 - A custom policy ships only after a measured gain.
 
-## 11. SQLite schema v1 (implemented in E6)
+## 11. SQLite schema (v1 in E6, v2 in E8)
 
 - The DB file is `%LOCALAPPDATA%\LocalTorrent\localtorrent.db`. It holds metadata only.
 - Every connection sets `PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON`. FULL is chosen because the data is small and durability matters more than speed.
@@ -299,7 +318,8 @@ CREATE TABLE scans (
   id INTEGER PRIMARY KEY, torrent_id TEXT NOT NULL REFERENCES torrents(id) ON DELETE CASCADE,
   file_path TEXT NOT NULL, sha256 TEXT, verdict TEXT NOT NULL,
   findings TEXT NOT NULL,                    -- JSON
-  engines TEXT NOT NULL,                     -- JSON: Defender platform/signature version, YARA rules version
+  engines TEXT NOT NULL,                     -- JSON EngineInfo: antivirus engine, yara-x and rules versions
+  layers TEXT NOT NULL DEFAULT '{}',       -- v2 (E8): JSON per-layer status + detected type
   scanned_at INTEGER NOT NULL
 );
 CREATE TABLE quarantine (
@@ -307,6 +327,8 @@ CREATE TABLE quarantine (
   sha256 TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL, restored_at INTEGER
 );   -- stored file = quarantine\<id>
 ```
+
+- **v2 (E8):** `ALTER TABLE scans ADD COLUMN layers TEXT NOT NULL DEFAULT '{}'`. `verdict` holds the JSON `Verdict`, `findings` the JSON finding list. Only the latest scan per torrent is kept. `quarantine` has no foreign key on purpose: records outlive their torrent.
 
 - **Ratio:** librqbit's `uploaded_bytes` covers only the current live session (it is 0 while paused). Core adds up the differences and saves them every 30 s, and on pause and shutdown.
 - **Not stored in SQLite:** have-bitfields (they live in the E6 fastresume files) and per-second stats.
@@ -340,6 +362,17 @@ impl Store {
     pub fn add_transfer(&self, id: &TorrentId, uploaded: u64, downloaded: u64) -> Result<(), EngineError>; // deltas
     pub fn mark_completed(&self, id: &TorrentId, at: i64) -> Result<(), EngineError>;
     pub fn delete_torrent(&self, id: &TorrentId) -> Result<(), EngineError>;
+    // E7
+    pub fn set_queue_pos(..); pub fn set_seed_options(..); pub fn add_seeding_secs(..);
+    // E8
+    pub fn replace_scans(&self, id: &TorrentId, rows: &[ScanRow]) -> Result<(), EngineError>;   // atomic
+    pub fn scans(&self, id: &TorrentId) -> Result<Vec<ScanRow>, EngineError>;                   // empty = never scanned
+    pub fn insert_quarantine(&self, torrent: &TorrentId, original: &Path, sha256: &str, reason: &str, at: i64) -> Result<QuarantineId, EngineError>;
+    pub fn set_quarantine_sha256(&self, q: QuarantineId, sha256: &str) -> Result<(), EngineError>;
+    pub fn delete_quarantine(&self, q: QuarantineId) -> Result<(), EngineError>;              // only after a failed move
+    pub fn list_quarantine(&self) -> Result<Vec<QuarantineEntry>, EngineError>;              // not restored
+    pub fn quarantine_entry(&self, q: QuarantineId) -> Result<Option<QuarantineEntry>, EngineError>;
+    pub fn mark_restored(&self, q: QuarantineId, at: i64) -> Result<(), EngineError>;
 }
 ```
 
@@ -379,7 +412,7 @@ Verified facts:
 | `downloadDir`, `language (system/pl/en)`, `theme (system/light/dark)` | immediately |
 | `limits { downKibps?, upKibps? }` | immediately (librqbit limits can change at runtime) |
 | `seeding { ratio?, minutes? }`, `queue { maxActiveDownloads, maxActiveSeeds }` (E7) | immediately |
-| `deepguard { enabled, autoScan }` (E8) | immediately |
+| `deepguard { enabled, autoScan, useAntivirus }` (E8; all `true` by default; `useAntivirus` added in E8 integration) | immediately (read when a scan starts) |
 | `listenPort`, `dht`, `upnp`, `network { bindInterface?, killSwitch }` (E7) | **next start**: these are read only when the session is created, and restarting the session means a full re-check while fastresume is off. `update_settings` returns them in `restartRequired` and emits a `notice`. |
 
 There is no PEX switch: librqbit has no option for it, and PEX stays on. If a user need appears, it becomes a patch.
@@ -387,3 +420,5 @@ There is no PEX switch: librqbit has no option for it, and PEX stays on. If a us
 ## 14. Out of scope here
 
 Cache and dedup (after MVP), statistics history, updater details (E11), YARA rule sourcing (E8).
+
+**Open UI gaps (from `docs/design/ui-v2-spec.md` §11), deferred to a later stage:** (5) renaming `network.killSwitch` (today it means "resume automatically when the interface returns"), (10) previewing a `.torrent` (name, files) before adding it, (11) a trackers list per torrent, (12) a per-torrent "no limit" override for rate limits, (14) a relaunch command so `restartRequired` settings apply without manual restart.

@@ -18,9 +18,15 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::api::{EngineError, FileIndex, Settings, StorageError, TorrentId};
+use crate::api::{
+    EngineError, FileIndex, QuarantineEntry, QuarantineId, Settings, StorageError, TorrentId,
+};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// v2 (E8): per-file layer statuses and detected type of a scan, JSON, so a stored
+/// `SecurityReport` can be shown again without rescanning.
+const SCHEMA_V2: &str = "ALTER TABLE scans ADD COLUMN layers TEXT NOT NULL DEFAULT '{}';";
 
 const SCHEMA_V1: &str = "
 CREATE TABLE torrents (
@@ -267,6 +273,9 @@ impl Store {
         if version < 1 {
             tx.execute_batch(SCHEMA_V1).map_err(map_err)?;
         }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_V2).map_err(map_err)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(map_err)?;
         tx.commit().map_err(map_err)?;
@@ -485,6 +494,172 @@ impl Store {
             .map_err(map_err)?;
         Ok(())
     }
+
+    /// Replaces the stored scan of a torrent (only the latest scan is kept), atomically.
+    pub fn replace_scans(&self, id: &TorrentId, rows: &[ScanRow]) -> Result<(), EngineError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(map_err)?;
+        tx.execute("DELETE FROM scans WHERE torrent_id = ?1", [id.as_str()])
+            .map_err(map_err)?;
+        for r in rows {
+            tx.execute(
+                "INSERT INTO scans (torrent_id, file_path, sha256, verdict, findings, engines,
+                   layers, scanned_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id.as_str(),
+                    path_to_sql(&r.file_path)?,
+                    r.sha256,
+                    r.verdict,
+                    r.findings,
+                    r.engines,
+                    r.layers,
+                    r.scanned_at,
+                ],
+            )
+            .map_err(map_err)?;
+        }
+        tx.commit().map_err(map_err)
+    }
+
+    /// Rows of the latest scan, in insertion (file) order. Empty = never scanned.
+    pub fn scans(&self, id: &TorrentId) -> Result<Vec<ScanRow>, EngineError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_path, sha256, verdict, findings, engines, layers, scanned_at
+                 FROM scans WHERE torrent_id = ?1 ORDER BY id",
+            )
+            .map_err(map_err)?;
+        let rows = stmt
+            .query_map([id.as_str()], |r| {
+                Ok(ScanRow {
+                    file_path: PathBuf::from(r.get::<_, String>(0)?),
+                    sha256: r.get(1)?,
+                    verdict: r.get(2)?,
+                    findings: r.get(3)?,
+                    engines: r.get(4)?,
+                    layers: r.get(5)?,
+                    scanned_at: r.get(6)?,
+                })
+            })
+            .map_err(map_err)?;
+        rows.collect::<Result<_, _>>().map_err(map_err)
+    }
+
+    /// Records a quarantine before the move, so a crash never leaves a moved file without a
+    /// record. Returns the id that names the stored file.
+    pub fn insert_quarantine(
+        &self,
+        torrent_id: &TorrentId,
+        original: &Path,
+        sha256: &str,
+        reason: &str,
+        at: i64,
+    ) -> Result<QuarantineId, EngineError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO quarantine (torrent_id, original_path, sha256, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                torrent_id.as_str(),
+                path_to_sql(original)?,
+                sha256,
+                reason,
+                at
+            ],
+        )
+        .map_err(map_err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// The sha256 of the file as actually stored (it may differ if it changed before the move).
+    pub fn set_quarantine_sha256(&self, q: QuarantineId, sha256: &str) -> Result<(), EngineError> {
+        self.conn()
+            .execute(
+                "UPDATE quarantine SET sha256 = ?2 WHERE id = ?1",
+                params![q, sha256],
+            )
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    /// Only for a quarantine whose move failed (the file never left its place).
+    pub fn delete_quarantine(&self, q: QuarantineId) -> Result<(), EngineError> {
+        self.conn()
+            .execute("DELETE FROM quarantine WHERE id = ?1", [q])
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    /// Files currently in quarantine (not restored), oldest first.
+    pub fn list_quarantine(&self) -> Result<Vec<QuarantineEntry>, EngineError> {
+        self.query_quarantine("WHERE restored_at IS NULL ORDER BY id", [])
+    }
+
+    /// One entry still in quarantine; `None` if unknown or already restored.
+    pub fn quarantine_entry(
+        &self,
+        q: QuarantineId,
+    ) -> Result<Option<QuarantineEntry>, EngineError> {
+        Ok(self
+            .query_quarantine("WHERE id = ?1 AND restored_at IS NULL", [q])?
+            .pop())
+    }
+
+    pub fn mark_restored(&self, q: QuarantineId, at: i64) -> Result<(), EngineError> {
+        self.conn()
+            .execute(
+                "UPDATE quarantine SET restored_at = ?2 WHERE id = ?1",
+                params![q, at],
+            )
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    fn query_quarantine(
+        &self,
+        tail: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<QuarantineEntry>, EngineError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, torrent_id, original_path, sha256, reason, created_at FROM quarantine {tail}"
+            ))
+            .map_err(map_err)?;
+        let rows = stmt
+            .query_map(args, |r| {
+                Ok(QuarantineEntry {
+                    id: r.get(0)?,
+                    torrent_id: r
+                        .get::<_, Option<String>>(1)?
+                        .and_then(|s| TorrentId::parse(&s).ok()),
+                    original_path: PathBuf::from(r.get::<_, String>(2)?),
+                    sha256: r.get(3)?,
+                    reason: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(map_err)?;
+        rows.collect::<Result<_, _>>().map_err(map_err)
+    }
+}
+
+/// One file of a stored scan (`scans` table, §11). JSON columns are written and read by Core;
+/// Storage does not interpret them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanRow {
+    pub file_path: PathBuf,
+    pub sha256: Option<String>,
+    /// JSON `Verdict`.
+    pub verdict: String,
+    /// JSON array of findings.
+    pub findings: String,
+    /// JSON `EngineInfo` (antivirus engine, yara-x and rules versions).
+    pub engines: String,
+    /// JSON: per-layer status and detected type (schema v2).
+    pub layers: String,
+    pub scanned_at: i64,
 }
 
 /// Windows paths are UTF-16 and may not be valid Unicode; refuse rather than store

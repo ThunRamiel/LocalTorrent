@@ -105,7 +105,7 @@ pub enum Verdict {
 impl Verdict {
     /// Torrent verdict = worst file verdict. NotScanned ranks above NoFindings so an
     /// unscanned file is never hidden behind "no known threats found".
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Verdict::NoFindings => 0,
             Verdict::NotScanned { .. } => 1,
@@ -161,6 +161,9 @@ pub struct SecurityReport {
     pub verdict: Verdict,
     pub files: Vec<FileReport>,
     pub engines: EngineInfo,
+    /// Unix seconds when the report was stored; `None` for a fresh, unsaved scan.
+    #[serde(default)]
+    pub scanned_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +267,7 @@ impl Scanner {
                 yara_x: YARA_X_VERSION.into(),
                 rules: RULES_VERSION.into(),
             },
+            scanned_at: None,
         }
     }
 

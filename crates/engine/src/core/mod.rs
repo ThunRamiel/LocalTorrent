@@ -12,6 +12,7 @@ mod input;
 mod net;
 mod paths;
 mod queue;
+mod security;
 mod settings;
 
 use std::{
@@ -37,9 +38,9 @@ use tokio::{sync::broadcast, task::JoinHandle};
 use crate::{
     api::{
         AddOptions, AddSource, CoreError, EngineConfig, EngineError, EngineEvent, EventKind,
-        FileEntry, FileIndex, Limits, NetInterface, NetworkError, PeerInfo, SessionRates, Settings,
-        SettingsPatch, SettingsUpdate, StatsEntry, StorageError, TorrentDetails, TorrentId,
-        TorrentOptions, TorrentState, TorrentSummary,
+        FileEntry, FileIndex, Limits, NetInterface, NetworkError, NetworkStatus, PeerInfo,
+        SessionRates, Settings, SettingsPatch, SettingsUpdate, StatsEntry, StorageError,
+        TorrentDetails, TorrentId, TorrentOptions, TorrentState, TorrentSummary, Verdict,
     },
     storage::{DesiredState, Store, StoredTorrent},
 };
@@ -67,6 +68,19 @@ const DOWN: &str = "network.interface_down";
 pub const FASTRESUME: bool = true;
 
 pub type EventReceiver = broadcast::Receiver<EngineEvent>;
+
+/// `notice` parameters (§6).
+type Params = std::collections::BTreeMap<&'static str, String>;
+
+fn iface(name: &str) -> Params {
+    Params::from([("interface", name.to_owned())])
+}
+
+fn with_iface(e: &EngineError, name: &str) -> Params {
+    let mut p = e.params();
+    p.insert("interface", name.to_owned());
+    p
+}
 
 struct Meta {
     bytes: Vec<u8>,
@@ -157,6 +171,10 @@ struct Entry {
     transfer: Transfer,
     last_state: TorrentState,
     last_stats: Option<StatsEntry>,
+    /// Queued or running DeepGuard scan (E8).
+    scan_task: Option<JoinHandle<()>>,
+    /// Verdict of the last scan; `None` = never scanned.
+    verdict: Option<Verdict>,
 }
 
 impl Entry {
@@ -182,6 +200,8 @@ impl Entry {
             transfer: Transfer::default(),
             last_state: TorrentState::FetchingMetadata,
             last_stats: None,
+            scan_task: None,
+            verdict: None,
         }
     }
 
@@ -253,11 +273,13 @@ pub struct Engine {
     sampler: Mutex<Option<JoinHandle<()>>>,
     watchdog: Mutex<Option<JoinHandle<()>>>,
     /// Startup notices (level, code), sent once someone subscribes (start runs before any).
-    startup_notices: Mutex<Vec<(&'static str, &'static str)>>,
+    startup_notices: Mutex<Vec<(&'static str, &'static str, Params)>>,
     /// `Settings::network.bind_interface` as read at start (binding applies on next start).
     bind_interface: Option<String>,
     /// The address the current session is bound to.
     bound_ip: Mutex<Option<IpAddr>>,
+    /// Bounds concurrent DeepGuard scans (`security::SCAN_SLOTS`).
+    scan_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Maps a librqbit error to our catalog by finding the OS error in the chain (§7).
@@ -316,14 +338,14 @@ impl Engine {
             Some(name) => match resolve_bind(&cfg, name) {
                 None => {
                     tracing::warn!(interface = %name, "bind interface has no address; offline");
-                    notices.push(("error", DOWN));
+                    notices.push(("error", DOWN, iface(name)));
                     (None, None)
                 }
                 Some(ip) => match new_session(&cfg, &s, Some(ip)).await {
                     Ok(session) => (Some(session), Some(ip)),
                     Err(e) => {
                         tracing::warn!(interface = %name, %ip, "binding failed; offline: {e}");
-                        notices.push(("error", e.code()));
+                        notices.push(("error", e.code(), with_iface(&e, name)));
                         (None, None)
                     }
                 },
@@ -335,7 +357,7 @@ impl Engine {
             Ok(t) => t,
             Err(e) => {
                 tracing::error!("cannot load stored torrents, starting with none: {e}");
-                notices.push(("error", e.code()));
+                notices.push(("error", e.code(), e.params()));
                 Vec::new()
             }
         };
@@ -355,6 +377,7 @@ impl Engine {
             startup_notices: Mutex::new(notices),
             bind_interface,
             bound_ip: Mutex::new(bound_ip),
+            scan_slots: Arc::new(tokio::sync::Semaphore::new(security::SCAN_SLOTS)),
         });
         let mut next_pos = 0;
         for mut t in stored {
@@ -397,6 +420,7 @@ impl Engine {
         e.transfer.total_up = t.uploaded;
         e.transfer.total_down = t.downloaded;
         e.transfer.seeding_ms = t.seeding_secs.saturating_mul(1000);
+        e.verdict = self.stored_verdict(&t.id);
         let id = t.id.clone();
         let mut install = false;
         match t.metainfo {
@@ -471,6 +495,7 @@ impl Engine {
                 EventKind::Notice {
                     level: "error",
                     code: e.code(),
+                    params: e.params(),
                 },
             );
         }
@@ -523,7 +548,8 @@ impl Engine {
         let tasks: Vec<_> = lock(&self.state)
             .torrents
             .values_mut()
-            .filter_map(|e| e.task.take())
+            .flat_map(|e| [e.task.take(), e.scan_task.take()])
+            .flatten()
             .collect();
         let sampler = lock(&self.sampler).take();
         let watchdog = lock(&self.watchdog).take();
@@ -946,14 +972,15 @@ impl Engine {
         };
         let state = observe(e).state;
         if state != e.last_state {
-            e.last_state = state.clone();
+            let prev = std::mem::replace(&mut e.last_state, state.clone());
             self.emit(
                 g,
                 EventKind::TorrentState {
                     id: id.clone(),
-                    state,
+                    state: state.clone(),
                 },
             );
+            self.on_transition(g, id, &prev, &state);
         }
     }
 
@@ -1100,9 +1127,9 @@ impl Engine {
                 .torrents
                 .get_mut(id)
                 .ok_or_else(|| EngineError::NotFound(id.clone()))?;
-            e.task.take()
+            [e.task.take(), e.scan_task.take()]
         };
-        if let Some(t) = task {
+        for t in task.into_iter().flatten() {
             t.abort();
             let _ = t.await; // cancelled; it holds no state we need
         }
@@ -1260,6 +1287,15 @@ impl Engine {
         net::list()
     }
 
+    /// Current interface binding (§5 `network_status`, §12).
+    pub fn network_status(&self) -> NetworkStatus {
+        NetworkStatus {
+            bind_interface: self.bind_interface.clone(),
+            bound_address: lock(&self.bound_ip).map(|ip| ip.to_string()),
+            online: lock(&self.session).is_some(),
+        }
+    }
+
     pub fn list(&self) -> Vec<TorrentSummary> {
         self.list_with_seq().1
     }
@@ -1359,8 +1395,15 @@ impl Engine {
             let mut g = lock(&self.state);
             if self.events.receiver_count() > 0 {
                 let notices = std::mem::take(&mut *lock(&self.startup_notices));
-                for (level, code) in notices {
-                    self.emit(&mut g, EventKind::Notice { level, code });
+                for (level, code, params) in notices {
+                    self.emit(
+                        &mut g,
+                        EventKind::Notice {
+                            level,
+                            code,
+                            params,
+                        },
+                    );
                 }
             }
             let mut changed = Vec::new();
@@ -1376,8 +1419,8 @@ impl Engine {
                     e.transfer.pending_seed_ms += elapsed_ms;
                 }
                 if obs.state != e.last_state {
-                    e.last_state = obs.state.clone();
-                    transitions.push((id.clone(), obs.state.clone()));
+                    let prev = std::mem::replace(&mut e.last_state, obs.state.clone());
+                    transitions.push((id.clone(), prev, obs.state.clone()));
                 }
                 let s = summary(id, e, &obs);
                 rates.down_bps += s.down_bps;
@@ -1390,6 +1433,7 @@ impl Engine {
                     up_bps: s.up_bps,
                     peers: s.peers,
                     eta_secs: s.eta_secs,
+                    ratio: s.ratio,
                 };
                 if full || e.last_stats.as_ref() != Some(&entry) {
                     changed.push(entry.clone());
@@ -1405,8 +1449,15 @@ impl Engine {
                     self.flush_transfer(&mut g, id);
                 }
             }
-            for (id, state) in transitions {
-                self.emit(&mut g, EventKind::TorrentState { id, state });
+            for (id, prev, state) in transitions {
+                self.emit(
+                    &mut g,
+                    EventKind::TorrentState {
+                        id: id.clone(),
+                        state: state.clone(),
+                    },
+                );
+                self.on_transition(&mut g, &id, &prev, &state);
             }
             if full || !changed.is_empty() {
                 self.emit(
@@ -1608,6 +1659,7 @@ impl Engine {
             EventKind::Notice {
                 level: "error",
                 code: DOWN,
+                params: iface(&self.bind_interface.clone().unwrap_or_default()),
             },
         );
     }
@@ -1627,6 +1679,7 @@ impl Engine {
                     EventKind::Notice {
                         level: "error",
                         code: e.code(),
+                        params: with_iface(&e, &self.bind_interface.clone().unwrap_or_default()),
                     },
                 );
                 return;
@@ -1671,6 +1724,7 @@ impl Engine {
                 EventKind::Notice {
                     level: "info",
                     code: "network.interface_up",
+                    params: iface(&self.bind_interface.clone().unwrap_or_default()),
                 },
             );
         }
@@ -1907,6 +1961,10 @@ fn summary(id: &TorrentId, e: &Entry, obs: &Observed) -> TorrentSummary {
         down_bps,
         up_bps: live.map_or(0, |l| l.upload_speed.as_bytes()),
         peers: live.map_or(0, |l| l.snapshot.peer_stats.live),
+        scanning: e.scan_task.is_some(),
+        verdict: e.verdict,
+        queue_position: e.queue_pos,
+        ratio: queue::ratio(e.transfer.total_up, e.transfer.total_down, total_bytes),
         eta_secs: (obs.state == TorrentState::Downloading && down_bps > 0)
             .then(|| remaining.div_ceil(down_bps)),
     }
